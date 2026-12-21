@@ -9,14 +9,18 @@ from __future__ import annotations
 import asyncio
 import base64
 import hashlib
+import hmac
 import json
+import os
+import re
+import secrets
 import sys
 from pathlib import Path
 from typing import Any
 
-from fastapi import FastAPI, File, HTTPException, UploadFile, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, File, HTTPException, Request, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
@@ -47,6 +51,8 @@ from opencinema.config import (
 )
 from opencinema.crew import ProductionCrew, validate_project
 from opencinema.db import Database
+from opencinema.limits import MAX_BLENDER_SAMPLES, MAX_DURATION_S, MAX_FPS, MAX_FRAME_BYTES, MAX_HEIGHT, MAX_WIDTH
+from opencinema.mcp_tools import McpContext, handle_rpc
 from opencinema.ollama_client import OllamaClient
 from opencinema.physics import simulate_world_at_time
 from opencinema.render.audio_engine import list_sapi_voices
@@ -74,13 +80,64 @@ ollama = OllamaClient()
 sandbox = PathSandbox({"data": DATA_DIR, "uploads": UPLOADS_DIR, "exports": EXPORTS_DIR, "renders": RENDERS_DIR})
 
 app = FastAPI(title="OpenCinema Studio API", version=__version__)
+
+# ── Local-only access ─────────────────────────────────────────────────────────
+# v0.1 answered CORS for any site (allow_origins=["*"] with credentials), so any web page open
+# in a browser on this PC could drive the API. Now only this PC's own pages may: the Studio
+# (any loopback port, including Vite on 5173). Scripts and agents send no Origin and are fine.
+# The Host check stops DNS rebinding (a site whose name resolves to 127.0.0.1).
+_LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "[::1]"}
+_LOOPBACK_ORIGIN = re.compile(r"https?://(127\.0\.0\.1|localhost|\[::1\])(:\d{1,5})?")
+_EXTRA_ORIGINS = {o.strip().rstrip("/") for o in os.environ.get("OPENCINEMA_ALLOWED_ORIGINS", "").split(",") if o.strip()}
+_EXTRA_HOSTS = {h.strip().lower() for h in os.environ.get("OPENCINEMA_ALLOWED_HOSTS", "").split(",") if h.strip()}
+
+
+def origin_allowed(origin: str | None) -> bool:
+    return origin is None or bool(_LOOPBACK_ORIGIN.fullmatch(origin)) or origin.rstrip("/") in _EXTRA_ORIGINS
+
+
+def host_allowed(host_header: str | None) -> bool:
+    host = (host_header or "").strip().lower()
+    name = host[: host.find("]") + 1] if host.startswith("[") else host.split(":")[0]
+    return name in _LOOPBACK_HOSTS or name in _EXTRA_HOSTS
+
+
+# ── MCP over HTTP: a bearer token kept in the data folder ─────────────────────
+MCP_TOKEN_PATH = DATA_DIR / "mcp-token"
+
+
+def mcp_token() -> str:
+    if not MCP_TOKEN_PATH.exists():
+        MCP_TOKEN_PATH.write_text(secrets.token_urlsafe(32), encoding="utf-8")
+    return MCP_TOKEN_PATH.read_text(encoding="utf-8").strip()
+
+
+mcp_token()  # made at start-up, so the owner can copy it into an agent's settings
+
+
+@app.middleware("http")
+async def local_only(request: Request, call_next):
+    if not host_allowed(request.headers.get("host")):
+        return JSONResponse(status_code=400, content={"ok": False, "error": "Unknown host. OpenCinema answers only on this PC."})
+    if not origin_allowed(request.headers.get("origin")):
+        return JSONResponse(status_code=403, content={"ok": False, "error": "Requests from other sites are refused."})
+    return await call_next(request)
+
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_origin_regex=_LOOPBACK_ORIGIN.pattern,
+    allow_origins=sorted(_EXTRA_ORIGINS),
+    allow_credentials=False,
+    allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
+    allow_headers=["content-type", "authorization", "mcp-protocol-version"],
 )
+
+
+@app.exception_handler(ValueError)
+async def value_error_handler(request: Request, exc: ValueError) -> JSONResponse:
+    """Bad input (an invalid project_id, a refused render size, a sandbox block) is a 400, not a 500."""
+    return JSONResponse(status_code=400, content={"ok": False, "error": str(exc)})
 
 
 class EventHub:
@@ -120,12 +177,15 @@ def _make_crew() -> ProductionCrew:
     return ProductionCrew(db=db, ollama=ollama, emit=hub.emit_sync)
 
 
+mcp_ctx = McpContext(db=db, crew=_make_crew(), exports_dir=EXPORTS_DIR, renders_dir=RENDERS_DIR)
+
+
 # ── Request Models ────────────────────────────────────────────────────────────
 
 class GenerateRequest(BaseModel):
     prompt: str = "Create a science-fiction movie about a civilization discovering an intelligent signal beneath the ocean."
     duration_s: float = Field(default=24.0, ge=2.0, le=300.0)
-    fps: int = 24
+    fps: int = Field(default=24, ge=1, le=MAX_FPS)
     resolution: str = "1080p"
     environment: str | None = None
     use_ollama: bool = True
@@ -139,10 +199,10 @@ class InspectRequest(BaseModel):
 
 
 class RenderRequest(BaseModel):
-    width: int = 640
-    height: int = 360
-    fps: int | None = None
-    max_duration_s: float | None = None
+    width: int = Field(default=640, ge=16, le=MAX_WIDTH)
+    height: int = Field(default=360, ge=16, le=MAX_HEIGHT)
+    fps: int | None = Field(default=None, ge=1, le=MAX_FPS)
+    max_duration_s: float | None = Field(default=None, gt=0, le=MAX_DURATION_S)
     engine: str = "software_3d"
     enable_tts: bool = True
 
@@ -154,20 +214,20 @@ class SandboxEvalRequest(BaseModel):
 
 class FrameSessionStart(BaseModel):
     project: dict[str, Any]
-    width: int = 1280
-    height: int = 720
-    fps: int = 24
+    width: int = Field(default=1280, ge=16, le=MAX_WIDTH)
+    height: int = Field(default=720, ge=16, le=MAX_HEIGHT)
+    fps: int = Field(default=24, ge=1, le=MAX_FPS)
 
 
 class FrameUpload(BaseModel):
-    frame_index: int
-    image_base64: str
+    frame_index: int = Field(ge=0, le=int(MAX_DURATION_S * MAX_FPS))
+    image_base64: str = Field(max_length=MAX_FRAME_BYTES * 4 // 3 + 64)
 
 
 class ExportBlenderRequest(BaseModel):
     resolution: str = "8k"
     engine: str = "CYCLES"
-    samples: int = 128
+    samples: int = Field(default=128, ge=1, le=MAX_BLENDER_SAMPLES)
 
 
 # ── Health & Discovery ────────────────────────────────────────────────────────
@@ -409,7 +469,7 @@ def api_render_mp4(project_id: str, req: RenderRequest) -> dict[str, Any]:
         width=req.width,
         height=req.height,
         fps=req.fps,
-        max_duration_s=req.max_duration_s,
+        max_duration_s=req.max_duration_s or MAX_DURATION_S,
         engine=req.engine,
         enable_tts=req.enable_tts,
         exports_dir=EXPORTS_DIR,
@@ -442,7 +502,9 @@ def api_render_session_frame(session_id: str, req: FrameUpload) -> dict[str, Any
     ext = "png" if "image/png" in raw_b64 else "jpg"
     if "," in raw_b64:
         raw_b64 = raw_b64.split(",", 1)[1]
-    data = base64.b64decode(raw_b64)
+    data = base64.b64decode(raw_b64, validate=True)
+    if len(data) > MAX_FRAME_BYTES:
+        raise HTTPException(status_code=413, detail="Frame exceeds 20MB.")
     return {"ok": True, **save_session_frame(session_id, req.frame_index, data, ext=ext)}
 
 
@@ -505,8 +567,41 @@ def api_sandbox_eval(req: SandboxEvalRequest) -> dict[str, Any]:
 
 # ── WebSocket Live Events ─────────────────────────────────────────────────────
 
+@app.post("/mcp")
+async def mcp_http(request: Request) -> Any:
+    """MCP over streamable HTTP (JSON replies). Needs `Authorization: Bearer <data/mcp-token>`."""
+    auth = request.headers.get("authorization", "")
+    if not (auth.startswith("Bearer ") and hmac.compare_digest(auth[7:].strip().encode(), mcp_token().encode())):
+        return JSONResponse(status_code=401, content={"jsonrpc": "2.0", "id": None, "error": {"code": -32001, "message": "Unauthorized"}},
+                            headers={"www-authenticate": "Bearer"})
+    if request.headers.get("origin"):
+        return JSONResponse(status_code=403, content={"jsonrpc": "2.0", "id": None, "error": {"code": -32001, "message": "MCP is for agents, not web pages."}})
+    body = await request.body()
+    if len(body) > 4 * 1024 * 1024:
+        return JSONResponse(status_code=413, content={"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Request too large"}})
+    try:
+        msg = json.loads(body)
+    except json.JSONDecodeError:
+        return JSONResponse(status_code=400, content={"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Parse error"}})
+    if isinstance(msg, list):
+        return JSONResponse(status_code=400, content={"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Batches are not supported"}})
+    reply = await asyncio.to_thread(handle_rpc, mcp_ctx, msg)
+    if reply is None:
+        return Response(status_code=202)
+    return JSONResponse(reply)
+
+
+@app.get("/mcp")
+def mcp_http_get() -> Response:
+    """No server-sent event stream: every reply comes back on its POST."""
+    return Response(status_code=405, headers={"allow": "POST"})
+
+
 @app.websocket("/ws/events")
 async def ws_events(ws: WebSocket) -> None:
+    if not origin_allowed(ws.headers.get("origin")) or not host_allowed(ws.headers.get("host")):
+        await ws.close(code=1008)
+        return
     await hub.connect(ws)
     await ws.send_text(json.dumps({"type": "connected", "service": "OpenCinema", "version": __version__}))
     try:

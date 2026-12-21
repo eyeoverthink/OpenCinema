@@ -236,7 +236,11 @@ Every shot enforces:
 ### 5. Security Sandboxes
 
 - **`PathSandbox`** (`backend/opencinema/sandbox.py`): Resolves symlinks and paths strictly inside configured roots (`data`, `uploads`, `exports`, `renders`), blocking `..` traversal, absolute escapes, null bytes, and disallowed extensions.
-- **`CodeSandbox`** (`backend/opencinema/sandbox.py`): AST-validated procedural math evaluator with `{"__builtins__": {}}` and an explicit math allow-list (`sin`, `cos`, `tan`, `sqrt`, `pow`, `abs`, `min`, `max`, `round`, `floor`, `ceil`, `exp`, `log`, `clamp`, `lerp`, `vec3`). Blocks imports, dunder identifiers, attribute access, lambdas, classes, functions, and expressions over 200 AST nodes.
+- **`CodeSandbox`** (`backend/opencinema/sandbox.py`): AST-validated procedural math evaluator with `{"__builtins__": {}}` and an explicit math allow-list (`sin`, `cos`, `tan`, `sqrt`, `pow`, `abs`, `min`, `max`, `round`, `floor`, `ceil`, `exp`, `log`, `clamp`, `lerp`, `vec3`). Blocks imports, dunder identifiers, attribute access, lambdas, classes, functions, and expressions over 200 AST nodes. Every `**`, `pow()` and `*` runs through size guards (exponent ≤ 100, integers ≤ 4096 bits, numbers only), text constants are refused, and math errors come back as a sandbox block, so `9**9**9`, `pow(9, 10**9)` or `[0]*10**9` can't freeze or exhaust the machine.
+- **`project_id`** is a plain slug (1–64 letters, digits, `_`, `-`; no Windows device names). It becomes part of file names, and v0.1 let an MCP client write a `.py` file outside `exports/` with one.
+- **Local-only API.** The server answers only `127.0.0.1`/`localhost` hosts (no DNS rebinding) and only this PC's own pages (any loopback origin). Requests from other sites get 403. Scripts and agents, which send no `Origin`, work as before. `OPENCINEMA_ALLOWED_ORIGINS` / `OPENCINEMA_ALLOWED_HOSTS` add more (comma-separated).
+- **Limits** (`backend/opencinema/limits.py`): renders up to 3840×2160, 60 fps, 300 s; Blender samples ≤ 4096; uploaded frames ≤ 20 MB. Out-of-range requests are refused (422/400), never silently clamped.
+- Tests: `tests/test_hardening.py` reproduces each of these attacks against v0.1 and checks the fix.
 
 ---
 
@@ -283,6 +287,15 @@ Add `backend/mcp_server.py` as a stdio MCP server in **OpenCode**, **Claude Code
   }
 }
 ```
+
+### MCP over HTTP (for kwant, OpenBot and other agent apps)
+
+The running Studio also serves the same 11 tools at **`POST http://127.0.0.1:8000/mcp`** (MCP streamable HTTP, JSON replies, protocol versions `2025-06-18`, `2025-03-26`, `2024-11-05`).
+
+- **Token:** made at start-up in `data/mcp-token`. Send `Authorization: Bearer <token>`. Keep it private; anyone with it can render, write exports and run the crew.
+- **Agents only:** a request carrying a browser `Origin` is refused, and so is any host other than loopback.
+- **kwant:** Tools → Add a tool → HTTP, URL `http://127.0.0.1:8000/mcp`, header `Authorization: Bearer <token>`, timeout 600 s. Then choose which bots may use it.
+- **OpenBot:** Marketplace → custom app → HTTP, the same URL and header.
 
 ### Exposed MCP Tools (11)
 

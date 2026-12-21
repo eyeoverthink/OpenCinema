@@ -227,7 +227,7 @@ def test_fastapi_endpoints_and_websocket_and_spa():
     sys.path.insert(0, str(BACKEND))
     from main import app
 
-    client = TestClient(app)
+    client = TestClient(app, base_url="http://127.0.0.1")
     r_root = client.get("/")
     assert r_root.status_code == 200
 
@@ -249,7 +249,7 @@ def test_fastapi_endpoints_and_websocket_and_spa():
     sb_bad = client.post("/api/sandbox/eval", json={"expression": "__import__('os')"})
     assert sb_bad.status_code == 400
 
-    with client.websocket_connect("/ws/events") as ws:
+    with client.websocket_connect("ws://127.0.0.1/ws/events") as ws:
         hello = json.loads(ws.receive_text())
         assert hello["type"] == "connected"
 
