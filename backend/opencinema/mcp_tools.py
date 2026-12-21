@@ -140,7 +140,7 @@ TOOLS: list[dict[str, Any]] = [
             "One call from an idea to a finished MP4: the 6-agent crew writes and plans the project, the Critic "
             "checks a frame of every scene and auto-corrects lighting and camera, then it renders an MP4 with "
             "dialogue, music and subtitles. Returns the project_id, the MP4 path and URL, and the Critic's report. "
-            "Takes about 1-3 minutes for a 10-second short."
+            "With engine sdxl (the default when ComfyUI runs) each scene is a real SDXL painting; allow 1-2 minutes per scene."
         ),
         "inputSchema": {
             "type": "object",
@@ -152,6 +152,9 @@ TOOLS: list[dict[str, Any]] = [
                 "width": {"type": "integer", "default": 640, "minimum": 16, "maximum": 1920},
                 "height": {"type": "integer", "default": 360, "minimum": 16, "maximum": 1080},
                 "render": {"type": "boolean", "default": True, "description": "false: plan and check only, no MP4."},
+                "engine": {"type": "string", "enum": ["auto", "sdxl", "preview"], "default": "auto",
+                           "description": "sdxl: real painted frames from local ComfyUI SDXL (about 1-2 min per scene), moved by each scene's camera move. "
+                                          "preview: fast box-shape layout preview. auto: sdxl when ComfyUI is ready, else preview (and it says so)."},
             },
             "required": ["prompt"],
         },
@@ -195,10 +198,27 @@ def make_short(ctx: McpContext, args: dict[str, Any]) -> dict[str, Any]:
         "critic": critic,
     }
     if args.get("render", True):
+        wanted = str(args.get("engine") or "auto")
+        if wanted not in {"auto", "sdxl", "preview"}:
+            raise ValueError("engine must be auto, sdxl or preview.")
+        engine = "software_3d"
+        if wanted in {"auto", "sdxl"}:
+            from .render.sdxl_stills import sdxl_available
+
+            avail = sdxl_available()
+            if avail["available"]:
+                engine = "sdxl_stills"
+            elif wanted == "sdxl":
+                raise ValueError(f"SDXL isn't available: {avail['reason']}")
+            else:
+                out["engine_note"] = f"Rendered as a box-shape layout preview, because SDXL isn't available: {avail['reason']}"
         render = render_project_mp4(
-            proj.model_dump(), width=width, height=height, max_duration_s=duration,
+            proj.model_dump(), width=width, height=height, max_duration_s=duration, engine=engine,
             exports_dir=ctx.exports_dir, renders_dir=ctx.renders_dir,
         )
+        out["engine"] = render["engine"]
+        if render.get("paintings"):
+            out["paintings"] = [{k: p[k] for k in ("scene_id", "move", "still_url", "repaints")} | {"critic": p["critic"]} for p in render["paintings"]]
         out["mp4"] = {k: render[k] for k in ("output_path", "download_url", "srt_url", "duration_s", "width", "height", "fps", "size_bytes", "tts_lines")}
         out["open_in_studio"] = f"http://127.0.0.1:8000{render['download_url']}"
     return out

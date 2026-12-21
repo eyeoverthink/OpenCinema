@@ -312,3 +312,77 @@ def test_encode_with_subtitles_and_loudnorm_finishes(tmp_path: Path):
 def test_compositor_never_uses_shortest():
     src = (BACKEND / "opencinema" / "render" / "compositor.py").read_text(encoding="utf-8")
     assert '"-shortest"' not in src
+
+
+# ── SDXL stills engine ────────────────────────────────────────────────────────
+
+def test_camera_moves_become_motion_over_a_still():
+    from PIL import Image
+    from opencinema.render.sdxl_stills import camera_window, view
+
+    z0, _, _ = camera_window("dolly_in", 0.0)
+    z1, _, _ = camera_window("dolly_in", 1.0)
+    assert z1 > z0  # pushes in
+    assert camera_window("dolly_out", 0.0)[0] > camera_window("dolly_out", 1.0)[0]  # pulls out
+    assert camera_window("truck_left", 0.0)[1] > camera_window("truck_left", 1.0)[1]  # moves left
+    assert camera_window("side_tracking", 0.0)[1] < camera_window("side_tracking", 1.0)[1]
+    assert camera_window("crane_up", 0.0)[2] > camera_window("crane_up", 1.0)[2]  # rises
+    still = Image.new("RGB", (1344, 768), (40, 60, 90))
+    for move in ("dolly_in", "orbit_left", "crash_zoom", "static_lock_off", "whatever_new_move"):
+        for t in (0.0, 0.5, 1.0):
+            assert view(still, move, t, 640, 360).size == (640, 360)
+
+
+def test_critic_flags_dark_and_flat_paintings():
+    from PIL import Image
+    from opencinema.render.sdxl_stills import critique
+
+    assert "too dark" in critique(Image.new("RGB", (64, 64), (5, 5, 5)))["issues"]
+    assert "flat, no contrast" in critique(Image.new("RGB", (64, 64), (120, 120, 120)))["issues"]
+    noise = Image.effect_noise((64, 64), 80).convert("RGB")
+    assert critique(noise)["ok"]
+
+
+def test_scenes_cross_fade_and_carry_subtitles():
+    from PIL import Image
+    from opencinema.render.sdxl_stills import PaintedScene, StillsRenderer
+
+    red = PaintedScene("S01", 0.0, 2.0, "static", "", Image.new("RGB", (1344, 768), (200, 0, 0)), "p", 1)
+    blue = PaintedScene("S02", 2.0, 2.0, "static", "A line of dialogue.", Image.new("RGB", (1344, 768), (0, 0, 200)), "p", 2)
+    r = StillsRenderer([red, blue], 320, 180)
+    mid = r.frame(1.0).getpixel((160, 90))
+    fade = r.frame(1.8).getpixel((160, 90))
+    assert mid[0] > 180 and mid[2] < 20
+    assert 40 < fade[0] < 180 and 40 < fade[2] < 180  # half red, half blue
+    plain = r.frame(3.0, subtitles=False)
+    with_sub = r.frame(3.0)
+    assert list(plain.getdata()) != list(with_sub.getdata())  # the subtitle is drawn
+
+
+def test_sdxl_engine_renders_real_paintings_end_to_end(tmp_path: Path):
+    """Real ComfyUI + SDXL: a 2-scene project becomes an MP4 of painted frames, not boxes."""
+    from opencinema.render.compositor import render_project_mp4
+    from opencinema.render.sdxl_stills import sdxl_available
+
+    avail = sdxl_available()
+    if not avail["available"]:
+        pytest.skip(f"SDXL not available here: {avail['reason']}")
+    proj = normalize_scene_language({"scene": "EXT. DESERT DUNES - NIGHT", "duration": 2,
+                                     "dialogue": "Something stirs.", "camera": {"movement": "dolly_in"}}).model_dump()
+    proj["scenes"][0]["scene_description"] = "Moonlit sand dunes under a starry sky, a glowing stone monolith in the distance."
+    res = render_project_mp4(proj, width=320, height=180, max_duration_s=2, engine="sdxl_stills", enable_tts=False,
+                             exports_dir=tmp_path / "ex", renders_dir=tmp_path / "rd", sdxl_steps=8, sdxl_seed=1234)
+    assert res["engine"] == "sdxl_stills"
+    assert len(res["paintings"]) == len(proj["scenes"])
+    assert all((tmp_path / "ex" / Path(p["still_url"]).name).is_file() for p in res["paintings"])
+    out = Path(res["output_path"])
+    raw = subprocess.run(["ffmpeg", "-v", "error", "-ss", "1.0", "-i", str(out), "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"],
+                         capture_output=True, check=True).stdout
+    import numpy as np
+
+    frame = np.frombuffer(raw, np.uint8).reshape(180, 320, 3)[20:160].astype(np.int16)
+    distinct = len(np.unique((frame // 8).reshape(-1, 3), axis=0))
+    g = frame.mean(axis=2)
+    textured = float(((np.abs(np.diff(g, axis=0))[:, :-1] + np.abs(np.diff(g, axis=1))[:-1, :]) > 3).mean())
+    # measured: a painted frame had 1033 colours and 44% textured pixels; the box preview 363 and 15%
+    assert distinct > 700 and textured > 0.30, f"looks like flat box art: {distinct} colours, {textured:.0%} textured"

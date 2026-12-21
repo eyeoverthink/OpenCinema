@@ -54,6 +54,8 @@ def render_project_mp4(
     renders_dir: Path = RENDERS_DIR,
     out_filename: str | None = None,
     progress_cb: Callable[[int, int], None] | None = None,
+    sdxl_steps: int = 28,
+    sdxl_seed: int | None = None,
 ) -> dict[str, Any]:
     ffmpeg = find_ffmpeg()
     if not ffmpeg:
@@ -86,6 +88,20 @@ def render_project_mp4(
         shutil.copy2(srt_path, srt_export_path)
 
     blender_exe = find_blender() if engine == "blender" else None
+
+    # SDXL stills: one real painting per scene from ComfyUI, moved by the scene's camera move.
+    paintings: list[dict[str, Any]] = []
+    stills = None
+    if engine == "sdxl_stills":
+        from .sdxl_stills import StillsRenderer, paint_scenes, reports
+
+        painted = paint_scenes(project, steps=sdxl_steps, base_seed=sdxl_seed)
+        stills = StillsRenderer(painted, width, height)
+        paintings = reports(painted)
+        for ps, rep in zip(painted, paintings):
+            still_name = f"{out_path.stem}_{ps.scene_id}.png"
+            ps.image.save(exports_dir / still_name)
+            rep["still_url"] = f"/exports/{still_name}"
 
     if engine == "blender" and blender_exe:
         script_path = work_dir / "scene_blender.py"
@@ -152,7 +168,10 @@ def render_project_mp4(
             try:
                 for i in range(total_frames):
                     gt = i / use_fps
-                    frame = render_frame_pil(project, gt, width=width, height=height, show_hud=True, show_subtitles=True)
+                    if stills is not None:
+                        frame = stills.frame(gt)
+                    else:
+                        frame = render_frame_pil(project, gt, width=width, height=height, show_hud=True, show_subtitles=True)
                     proc.stdin.write(frame.tobytes())
                     if progress_cb and (i % 10 == 0 or i == total_frames - 1):
                         progress_cb(i + 1, total_frames)
@@ -165,7 +184,7 @@ def render_project_mp4(
         if rc != 0:
             stderr = log_path.read_text(encoding="utf-8", errors="ignore")
             raise RuntimeError(f"FFmpeg exited {rc}: {stderr[-600:]}")
-        used_engine = "software_3d_ffmpeg"
+        used_engine = "sdxl_stills" if stills is not None else "software_3d_ffmpeg"
 
     shutil.rmtree(work_dir, ignore_errors=True)
     size_bytes = out_path.stat().st_size
@@ -183,6 +202,7 @@ def render_project_mp4(
         "engine": used_engine,
         "tts_lines": audio_info["tts_lines_synthesized"],
         "subtitle_count": srt_count,
+        "paintings": paintings,
     }
 
 

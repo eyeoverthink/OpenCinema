@@ -16,7 +16,7 @@ import re
 import secrets
 import sys
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import FastAPI, File, HTTPException, Request, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
@@ -203,7 +203,7 @@ class RenderRequest(BaseModel):
     height: int = Field(default=360, ge=16, le=MAX_HEIGHT)
     fps: int | None = Field(default=None, ge=1, le=MAX_FPS)
     max_duration_s: float | None = Field(default=None, gt=0, le=MAX_DURATION_S)
-    engine: str = "software_3d"
+    engine: Literal["software_3d", "sdxl_stills", "blender"] = "software_3d"
     enable_tts: bool = True
 
 
