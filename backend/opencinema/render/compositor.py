@@ -133,18 +133,30 @@ def render_project_mp4(
             cmd += ["-c:s", "mov_text", "-metadata:s:s:0", "language=eng"]
         cmd += ["-shortest", "-movflags", "+faststart", str(out_path)]
 
-        proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        assert proc.stdin is not None
-        for i in range(total_frames):
-            gt = i / use_fps
-            frame = render_frame_pil(project, gt, width=width, height=height, show_hud=True, show_subtitles=True)
-            proc.stdin.write(frame.tobytes())
-            if progress_cb and (i % 10 == 0 or i == total_frames - 1):
-                progress_cb(i + 1, total_frames)
-        proc.stdin.close()
-        stderr = proc.stderr.read().decode("utf-8", errors="ignore") if proc.stderr else ""
-        rc = proc.wait()
+        # ffmpeg's messages go to a file, never to an unread pipe: with stderr=PIPE left unread while
+        # frames were written to stdin, ffmpeg filled the pipe with progress lines, stopped reading
+        # frames, and both sides waited forever (a 20 s 1080p trailer hung this way). -nostats keeps
+        # the log small; the log is read only after ffmpeg exits.
+        cmd.insert(1, "-nostats")
+        log_path = work_dir / "ffmpeg.log"
+        with open(log_path, "wb") as log:
+            proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=log)
+            assert proc.stdin is not None
+            try:
+                for i in range(total_frames):
+                    gt = i / use_fps
+                    frame = render_frame_pil(project, gt, width=width, height=height, show_hud=True, show_subtitles=True)
+                    proc.stdin.write(frame.tobytes())
+                    if progress_cb and (i % 10 == 0 or i == total_frames - 1):
+                        progress_cb(i + 1, total_frames)
+                proc.stdin.close()
+            except BaseException:
+                proc.kill()  # never leave an ffmpeg waiting for frames that won't come
+                proc.wait()
+                raise
+            rc = proc.wait()
         if rc != 0:
+            stderr = log_path.read_text(encoding="utf-8", errors="ignore")
             raise RuntimeError(f"FFmpeg exited {rc}: {stderr[-600:]}")
         used_engine = "software_3d_ffmpeg"
 

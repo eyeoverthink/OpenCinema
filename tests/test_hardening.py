@@ -236,3 +236,46 @@ def test_make_short_refuses_bad_requests(client: TestClient, args: dict):
     reply = client.post("/mcp", json=_rpc(10, "tools/call", {"name": "opencinema_make_short", "arguments": args}),
                         headers={"Authorization": f"Bearer {mcp_token()}"}).json()
     assert reply["result"]["isError"] is True
+
+
+# ── Rendering never deadlocks on ffmpeg's own output ──────────────────────────
+
+def test_render_does_not_deadlock_when_ffmpeg_talks_a_lot(tmp_path: Path, monkeypatch):
+    """v0.1 piped ffmpeg's stderr and never read it while writing frames. A chatty ffmpeg filled the
+    pipe and both sides waited forever: a 20 s 1080p trailer hung for an hour. Forcing -loglevel debug
+    reproduces that in seconds. Fails (times out) on v0.1; passes once stderr goes to a file."""
+    import threading
+    from opencinema.render import compositor
+
+    real_popen = compositor.subprocess.Popen
+    started = []
+
+    def chatty_popen(cmd, *a, **kw):
+        if isinstance(cmd, list) and "-i" in cmd and "-" in cmd:
+            cmd = [cmd[0], "-loglevel", "debug"] + [c for c in cmd[1:] if c != "-nostats"]
+        p = real_popen(cmd, *a, **kw)
+        started.append(p)
+        return p
+
+    monkeypatch.setattr(compositor.subprocess, "Popen", chatty_popen)
+    proj = normalize_scene_language({"scene": "Deadlock check", "duration": 4, "dialogue": "Testing."}).model_dump()
+    result: dict = {}
+
+    def go():
+        try:
+            result["r"] = compositor.render_project_mp4(proj, width=320, height=180, max_duration_s=4,
+                                                        exports_dir=tmp_path / "ex", renders_dir=tmp_path / "rd", enable_tts=False)
+        except Exception as exc:  # surfaced below
+            result["e"] = exc
+
+    (tmp_path / "ex").mkdir()
+    (tmp_path / "rd").mkdir()
+    t = threading.Thread(target=go, daemon=True)
+    t.start()
+    t.join(timeout=120)
+    if t.is_alive():
+        for p in started:
+            p.kill()
+        pytest.fail("render deadlocked: ffmpeg's unread stderr filled the pipe")
+    assert "e" not in result, result.get("e")
+    assert Path(result["r"]["output_path"]).stat().st_size > 1000
