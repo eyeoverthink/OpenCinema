@@ -113,6 +113,39 @@ def validate_project(project: MovieProject) -> dict[str, Any]:
     return {"valid": len(errors) == 0, "score": score, "errors": errors, "warnings": warnings, "checks": checks}
 
 
+def fit_durations(raw: list[Any], total: float, minimum: float = 2.0) -> list[float]:
+    """Scene lengths that add up to `total`, keeping the writer's proportions; none shorter than `minimum`.
+    Missing or unreadable lengths count as an average scene."""
+    n = len(raw)
+    if n == 0:
+        return []
+    total = float(total)
+    if total <= minimum * n:
+        return [total / n] * n
+    vals: list[float | None] = []
+    for v in raw:
+        try:
+            f = float(v)
+            vals.append(f if f > 0 else None)
+        except (TypeError, ValueError):
+            vals.append(None)
+    known = [v for v in vals if v is not None]
+    avg = sum(known) / len(known) if known else total / n
+    weights = [v if v is not None else avg for v in vals]
+    fixed: dict[int, float] = {}
+    while True:  # pin too-short scenes at the minimum and share the rest by weight
+        free = [i for i in range(n) if i not in fixed]
+        left = total - sum(fixed.values())
+        wsum = sum(weights[i] for i in free)
+        out = {i: left * weights[i] / wsum for i in free}
+        short = [i for i, d in out.items() if d < minimum]
+        if not short:
+            break
+        for i in short:
+            fixed[i] = minimum
+    return [fixed.get(i, out.get(i, minimum)) for i in range(n)]
+
+
 def _deterministic_scenes_plan(prompt: str, env: str, target_duration_s: float) -> dict[str, Any]:
     count = max(1, min(8, int(round(target_duration_s / 6.0)) or 1))
     dur_each = round(target_duration_s / count, 2)
@@ -323,11 +356,13 @@ class ProductionCrew:
         move_seq = OCEAN_MOVES if env == "deep_ocean" else GENERIC_MOVES
         scenes: list[SceneSpec] = []
         raw_scenes = story["scenes"]
+        # the writer's lengths are a guide; the film must last as long as asked (it gave 5 x 5 s for 30 s)
+        scene_lengths = fit_durations([sr.get("duration") for sr in raw_scenes], duration_s)
         for i, sr in enumerate(raw_scenes):
             move_id = move_seq[i % len(move_seq)]
             move = get_camera_move(move_id)
             clean_desc = strip_camera_terms(str(sr.get("description") or sr.get("scene") or "Opening beat"))
-            sc_dur = max(2.0, float(sr.get("duration") or round(duration_s / len(raw_scenes), 2)))
+            sc_dur = scene_lengths[i]
             sc = SceneSpec(
                 id=f"S{i + 1:02d}",
                 scene=str(sr.get("scene") or f"Scene {i + 1}"),

@@ -12,9 +12,12 @@ moves on its own. Characters can look different between scenes, because each pai
 
 from __future__ import annotations
 
+import base64
 import io
+import json
 import math
 import os
+import re
 import time
 import uuid
 import zlib
@@ -115,18 +118,170 @@ def paint(prompt: str, negative: str = NEGATIVE, seed: int = 0, steps: int = 28,
 
 # ── prompts and the Critic ────────────────────────────────────────────────────
 
-def scene_prompt(scene: dict[str, Any], project: dict[str, Any]) -> str:
-    """A short SDXL prompt (CLIP reads ~77 tokens): place, the first sentence of the action, light."""
+# What each world looks like, said first in the prompt (CLIP weighs the start most), what must not
+# appear, and the question the vision Critic asks. Without this, "deep ocean" at the end of a prompt
+# made SDXL paint the sea from above: ships on waves, beaches, no water around the subject.
+ENV_LOOK: dict[str, dict[str, Any]] = {
+    "deep_ocean": {
+        "lead": "underwater photograph deep beneath the ocean surface, fully submerged, dark blue water, "
+                "drifting particles, faint shafts of light from far above",
+        "negative": "sky, clouds, sun, beach, shoreline, dry sand, ocean waves, water surface, above water, horizon, boat deck",
+        "check": ("underwater", "Is this picture taken underwater, beneath the water surface (not at a beach and not above the waves)?",
+                  "not underwater"),
+        "emphasis": "(underwater scene, fully submerged, no sky:1.4)",
+    },
+    "desert_monolith": {
+        "lead": "vast desert landscape, wind-carved sand dunes",
+        "negative": "ocean, sea, snow, forest, city",
+        "check": ("desert", "Is this a desert landscape?", "not a desert"),
+        "emphasis": "(desert, sand dunes:1.4)",
+    },
+    "cyber_rooftop": {
+        "lead": "neon-lit city rooftop at night, cyberpunk skyline",
+        "negative": "forest, ocean, desert, daylight countryside",
+        "check": ("rooftop", "Is this a city rooftop or city skyline at night?", "not a city rooftop"),
+        "emphasis": "(neon city rooftop at night:1.4)",
+    },
+    "scifi_observatory": {
+        "lead": "inside a futuristic observatory, giant telescope, starfield through an open dome",
+        "negative": "forest, ocean, beach, desert",
+        "check": ("observatory", "Is this the inside of an observatory or a futuristic science facility?", "not an observatory"),
+        "emphasis": "(futuristic observatory interior:1.4)",
+    },
+    "noir_studio": {
+        "lead": "black-and-white 1940s film noir interior, venetian blind shadows",
+        "negative": "bright colors, daylight landscape",
+        "check": ("noir", "Is this a dark black-and-white film noir style interior?", "not film noir"),
+        "emphasis": "(black and white film noir:1.4)",
+    },
+}
+PEOPLE_CHECK = ("people", "Is at least one person, such as a diver or an explorer, clearly visible?", "no people")
+_NUMBERS = ["", "a", "two", "three", "four", "five"]
+_THEY = re.compile(r"\b(they|their|them|we|our|us)\b", re.I)
+
+
+def _env(scene: dict[str, Any]) -> str:
+    return str((scene.get("world", {}) or {}).get("environment", ""))
+
+
+def cast_in_scene(scene: dict[str, Any], project: dict[str, Any]) -> list[dict[str, Any]]:
+    """Who is in the shot: cast named in the description or the scene's actions, or everyone for "they"."""
+    cast = [c for c in project.get("characters", []) or [] if c.get("name")]
+    desc = str(scene.get("scene_description", ""))
+    text = " ".join([desc] + [str(b.get("action", "")) for b in scene.get("characters", []) or []])
+    named = [c for c in cast if re.search(rf"\b{re.escape(str(c['name']))}\b", text, re.I)]
+    if not named and _THEY.search(desc):
+        named = cast
+    return named
+
+
+def _people_phrase(people: list[dict[str, Any]]) -> str:
+    if not people:
+        return ""
+    role = str(people[0].get("role") or "explorer").lower()
+    look = str(people[0].get("appearance") or people[0].get("wardrobe") or "")
+    look = look.split(" in ", 1)[1] if " in " in look else look
+    n = len(people)
+    who = f"{_NUMBERS[n] if n < len(_NUMBERS) else n} {role}{'s' if n > 1 else ''}"
+    return f"{who} in {look}".strip() if look else who
+
+
+def scene_checks(scene: dict[str, Any], project: dict[str, Any]) -> list[tuple[str, str]]:
+    """The yes/no questions the vision Critic asks about this scene's painting."""
+    checks = []
+    look = ENV_LOOK.get(_env(scene))
+    if look:
+        checks.append(look["check"][:2])
+    if cast_in_scene(scene, project):
+        checks.append(PEOPLE_CHECK[:2])
+    return checks
+
+
+def _issue_labels() -> dict[str, str]:
+    labels = {key: label for look in ENV_LOOK.values() for key, _, label in [look["check"]]}
+    labels[PEOPLE_CHECK[0]] = PEOPLE_CHECK[2]
+    return labels
+
+
+def scene_prompt(scene: dict[str, Any], project: dict[str, Any], emphasis: set[str] | frozenset[str] = frozenset()) -> str:
+    """SDXL prompt: the world's look first, then the action, the cast as they look, place and light.
+    `emphasis` holds the vision Critic's issues from an earlier try; each one is pushed to the front, weighted."""
+    env = _env(scene)
+    look = ENV_LOOK.get(env, {})
+    people = cast_in_scene(scene, project)
     heading = str(scene.get("scene", "")).replace("INT.", "interior,").replace("EXT.", "exterior,").replace(" - ", ", ")
+    if re.fullmatch(r"\s*(scene\s*)?\d+\s*", heading, re.I):
+        heading = ""  # a bare scene number is not a place
     desc = " ".join(str(scene.get("scene_description", "")).split())
     # the whole action, not just its first sentence: the subject is often in the second one
-    # ("...the moon and stars. Suddenly, a massive monolith rises")
     first = desc[:260].rstrip(" .,") if desc else ""
     light = scene.get("lighting", {}) or {}
     mood = f"{light.get('style', 'cinematic')} lighting"
-    env = str((scene.get("world", {}) or {}).get("environment", "")).replace("_", " ")
-    parts = [p for p in (first, heading.lower(), env, mood, STYLE) if p]
+    front = []
+    labels = _issue_labels()
+    if look and labels.get(look["check"][0]) in emphasis:
+        front.append(look["emphasis"])
+    if people and PEOPLE_CHECK[2] in emphasis:
+        front.append(f"({_people_phrase(people)}:1.3)")
+    place = look.get("lead") or env.replace("_", " ")
+    parts = [p for p in (*front, place, first, _people_phrase(people), heading.lower(), mood, STYLE) if p]
     return ", ".join(parts)
+
+
+def scene_negative(scene: dict[str, Any]) -> str:
+    extra = ENV_LOOK.get(_env(scene), {}).get("negative", "")
+    return f"{NEGATIVE}, {extra}" if extra else NEGATIVE
+
+
+# ── the vision Critic: a local model looks at the painting ────────────────────
+
+VISION_MODEL = os.environ.get("OPENCINEMA_VISION_MODEL", "qwen3-vl:4b")
+
+
+def vision_available(base_url: str = OLLAMA_BASE_URL, model: str = VISION_MODEL) -> bool:
+    try:
+        with httpx.Client(timeout=4.0) as c:
+            names = {m.get("name") for m in c.get(f"{base_url}/api/tags").json().get("models", [])}
+    except Exception:  # noqa: BLE001
+        return False
+    return model in names
+
+
+def vision_check(img: Image.Image, scene: dict[str, Any], project: dict[str, Any],
+                 base_url: str = OLLAMA_BASE_URL, model: str = VISION_MODEL) -> dict[str, Any]:
+    """Ask the local vision model the scene's yes/no questions. Never blocks a render: if the model
+    isn't there, the result says so and the pixel Critic's verdict stands."""
+    checks = scene_checks(scene, project)
+    if not checks:
+        return {"available": True, "issues": [], "answers": {}}
+    small = img.convert("RGB")
+    small.thumbnail((768, 768))
+    buf = io.BytesIO()
+    small.save(buf, "JPEG", quality=85)
+    question = ("Look at the picture and answer each question with true or false. Judge only what is visible.\n"
+                + "\n".join(f"{k}: {q}" for k, q in checks))
+    schema = {"type": "object", "properties": {k: {"type": "boolean"} for k, _ in checks}, "required": [k for k, _ in checks]}
+    try:
+        with httpx.Client(timeout=180.0) as c:
+            r = c.post(f"{base_url}/api/chat", json={
+                "model": model, "stream": False, "think": False, "format": schema, "options": {"temperature": 0},
+                "messages": [{"role": "user", "content": question, "images": [base64.b64encode(buf.getvalue()).decode()]}]})
+            r.raise_for_status()
+            answers = json.loads(r.json()["message"]["content"])
+    except Exception as exc:  # noqa: BLE001 - no vision model: say so, don't fail the film
+        return {"available": False, "issues": [], "answers": {}, "error": f"{type(exc).__name__}: {str(exc)[:160]}"}
+    labels = _issue_labels()
+    issues = [labels[k] for k, _ in checks if answers.get(k) is not True]
+    return {"available": True, "issues": issues, "answers": {k: answers.get(k) for k, _ in checks}}
+
+
+def free_comfy_vram(base_url: str = COMFYUI_BASE_URL) -> bool:
+    """Ask ComfyUI to unload SDXL so the vision model fits on the same 8 GB card."""
+    try:
+        with httpx.Client(timeout=30.0) as c:
+            return c.post(f"{base_url}/free", json={"unload_models": True, "free_memory": True}).status_code == 200
+    except Exception:  # noqa: BLE001
+        return False
 
 
 def critique(img: Image.Image) -> dict[str, Any]:
@@ -157,27 +312,55 @@ class PaintedScene:
 
 
 def paint_scenes(project: dict[str, Any], steps: int = 28, base_seed: int | None = None, max_tries: int = 3) -> list[PaintedScene]:
+    """Paint every scene, then let the Critics look: pixels (dark, blown out, flat) and the local vision
+    model (does it show the scene's world and its cast?). Failed scenes are repainted with the missing
+    thing weighted at the front of the prompt and a new seed. SDXL and the vision model take turns on
+    the GPU, in batches, so an 8 GB card holds only one of them at a time."""
     avail = sdxl_available()
     if not avail["available"]:
         raise PaintError(avail["reason"])
-    free_ollama_vram()
     # A stable seed per project (hash() changes every run): the same project paints the same way.
     base = int(base_seed if base_seed is not None else zlib.crc32(str(project.get("project_id", "")).encode()) % 10_000_000)
+    scenes = project.get("scenes", [])
+    state = [{"tries": [], "best": None, "emphasis": set()} for _ in scenes]
+    pending = list(range(len(scenes)))
+    for attempt in range(max_tries):
+        free_ollama_vram()
+        fresh = {}
+        for i in pending:
+            sc = scenes[i]
+            prompt = scene_prompt(sc, project, frozenset(state[i]["emphasis"]))
+            seed = base + i * 1000 + attempt
+            img = paint(prompt, negative=scene_negative(sc), seed=seed, steps=steps)
+            fresh[i] = (img, {"seed": seed, "prompt": prompt, **critique(img)})
+        if any(fresh[i][1]["ok"] and scene_checks(scenes[i], project) for i in pending):
+            free_comfy_vram()  # SDXL out of the card before the vision model loads
+        still = []
+        for i in pending:
+            img, entry = fresh[i]
+            if entry["ok"] and scene_checks(scenes[i], project):
+                v = vision_check(img, scenes[i], project)
+                entry["vision"] = v.get("answers", {}) if v["available"] else f"unavailable ({v.get('error', 'no model')})"
+                entry["issues"] = entry["issues"] + v["issues"]
+                entry["ok"] = not entry["issues"]
+                state[i]["emphasis"] |= set(v["issues"])
+            state[i]["tries"].append(entry)
+            best = state[i]["best"]
+            if best is None or len(entry["issues"]) <= len(best[1]["issues"]):
+                state[i]["best"] = (img, entry)
+            if not entry["ok"]:
+                still.append(i)
+        pending = still
+        if not pending:
+            break
+    free_ollama_vram()  # the vision model is done; give the card back
     out = []
-    for i, sc in enumerate(project.get("scenes", [])):
-        prompt = scene_prompt(sc, project)
-        tries = []
-        img = None
-        seed = base + i * 1000
-        for attempt in range(max_tries):
-            img = paint(prompt, seed=seed + attempt, steps=steps)
-            report = critique(img)
-            tries.append({"seed": seed + attempt, **report})
-            if report["ok"]:
-                break
+    for i, sc in enumerate(scenes):
+        img, chosen = state[i]["best"]
+        chosen["chosen"] = True
         out.append(PaintedScene(sc.get("id", f"S{i+1:02d}"), float(sc.get("start_s", 0)), float(sc.get("duration", 5)),
                                 str((sc.get("camera") or {}).get("move_id") or "dolly_in"), str(sc.get("dialogue", "")),
-                                img, prompt, tries[-1]["seed"], tries))
+                                img, chosen["prompt"], chosen["seed"], state[i]["tries"]))
     return out
 
 
@@ -287,9 +470,13 @@ class StillsRenderer:
 
 
 def reports(scenes: list[PaintedScene]) -> list[dict[str, Any]]:
+    def chosen(s: PaintedScene) -> dict[str, Any]:
+        return next((c for c in s.critic if c.get("chosen")), s.critic[-1])
+
     return [{"scene_id": s.scene_id, "seed": s.seed, "move": s.move, "prompt": s.prompt,
-             "critic": s.critic[-1], "repaints": len(s.critic) - 1} for s in scenes]
+             "critic": chosen(s), "repaints": len(s.critic) - 1} for s in scenes]
 
 
 __all__ = ["PaintError", "sdxl_available", "paint", "paint_scenes", "camera_window", "view", "StillsRenderer", "reports", "critique",
-           "scene_prompt", "free_ollama_vram", "math"]
+           "scene_prompt", "scene_negative", "scene_checks", "cast_in_scene", "vision_available", "vision_check",
+           "free_comfy_vram", "free_ollama_vram", "ENV_LOOK", "math"]

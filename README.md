@@ -233,6 +233,8 @@ Every shot enforces:
 - Detects `UNDEREXPOSED`, `OVEREXPOSED`, `LOW_CONTRAST`, and `WEAK_CENTER_SUBJECT`.
 - When `auto_correct: true`, applies targeted lighting/lens adjustments, persists the updated project to SQLite, re-renders the corrected frame, and returns before/after metrics and URLs.
 
+**SDXL paintings get a second, vision Critic** (added 2026-12-21). Pixel numbers can't tell a beach from the sea floor: the first underwater test scored five wrong paintings 100/100. Now each painting is also shown to a local vision model through Ollama (`qwen3-vl:4b` by default, `OPENCINEMA_VISION_MODEL` to change it), which answers yes/no questions from the scene: is this the scene's world (underwater, desert, rooftop…), and is the cast visible when the script puts them in the shot. A "no" repaints that scene with the missing thing weighted at the front of the prompt and a new seed (up to 3 tries). Prompts now start with the world's look, describe the cast as written (for example "two deep-sea divers in matte pressure suit…"), and exclude what doesn't belong (sky, beach, water surface for `deep_ocean`). SDXL and the vision model take turns on the GPU, so an 8 GB card works. If no vision model is installed, the render still finishes and the report says the check was unavailable. Scene lengths are also fitted to the requested duration.
+
 ### 5. Security Sandboxes
 
 - **`PathSandbox`** (`backend/opencinema/sandbox.py`): Resolves symlinks and paths strictly inside configured roots (`data`, `uploads`, `exports`, `renders`), blocking `..` traversal, absolute escapes, null bytes, and disallowed extensions.

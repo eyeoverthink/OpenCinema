@@ -386,3 +386,119 @@ def test_sdxl_engine_renders_real_paintings_end_to_end(tmp_path: Path):
     textured = float(((np.abs(np.diff(g, axis=0))[:, :-1] + np.abs(np.diff(g, axis=1))[:-1, :]) > 3).mean())
     # measured: a painted frame had 1033 colours and 44% textured pixels; the box preview 363 and 15%
     assert distinct > 700 and textured > 0.30, f"looks like flat box art: {distinct} colours, {textured:.0%} textured"
+
+
+# ── paintings must match the script (the underwater test, 2026-12-21) ─────────
+# The crew wrote "Alex and Morgan descend ... into the deep ocean", yet SDXL painted ships on
+# the surface and beaches, with no divers, and the pixel-only Critic scored every scene 100.
+
+DIVERS = [
+    {"id": "1", "name": "Alex", "role": "Deep-sea Diver", "appearance": "Deep-sea explorer in matte pressure suit with subtle cyan visor glow",
+     "wardrobe": "Dark slate exosuit with articulated joints and shoulder beacon"},
+    {"id": "2", "name": "Morgan", "role": "Deep-sea Diver", "appearance": "Deep-sea explorer in matte pressure suit with subtle cyan visor glow",
+     "wardrobe": "Dark slate exosuit with articulated joints and shoulder beacon"},
+]
+
+
+def ocean_scene(desc: str, action: str = "") -> dict:
+    return {"id": "S01", "scene": "1", "scene_description": desc, "world": {"environment": "deep_ocean"},
+            "lighting": {"style": "cinematic"}, "characters": [{"id": "1", "action": action}]}
+
+
+def test_ocean_prompt_puts_underwater_first_and_shows_the_cast():
+    from opencinema.render.sdxl_stills import scene_negative, scene_prompt
+
+    proj = {"characters": DIVERS}
+    p = scene_prompt(ocean_scene("Alex and Morgan descend from a salvage ship into the deep ocean."), proj).lower()
+    assert "underwater" in p[:80], p  # CLIP weighs the start of a prompt most
+    assert "pressure suit" in p or "exosuit" in p, p  # the divers are described, so they get painted
+    assert "diver" in p, p
+    assert ", 1," not in p, p  # a bare scene number is not a place
+    neg = scene_negative(ocean_scene("x")).lower()
+    for word in ("beach", "sky", "water surface"):
+        assert word in neg, neg
+
+
+def test_cast_comes_from_the_action_or_they_and_not_from_nowhere():
+    from opencinema.render.sdxl_stills import scene_checks, scene_prompt
+
+    proj = {"characters": DIVERS}
+    they = ocean_scene("They come across an ancient alien disc buried among the debris.")
+    assert "diver" in scene_prompt(they, proj).lower()
+    by_action = ocean_scene("An ancient alien disc lies in the debris.", action="Alex brushes silt off the disc.")
+    assert "diver" in scene_prompt(by_action, proj).lower()
+    sub = ocean_scene("A small submarine arrives with its searchlights on.")
+    assert "diver" not in scene_prompt(sub, proj).lower()
+    assert [k for k, _ in scene_checks(sub, proj)] == ["underwater"]
+    assert [k for k, _ in scene_checks(they, proj)] == ["underwater", "people"]
+
+
+def test_scene_lengths_fill_the_requested_duration():
+    from opencinema.crew import fit_durations
+
+    got = fit_durations([5, 5, 5, 5, 5], 30.0)  # what the writer returned for a 30 s request
+    assert abs(sum(got) - 30.0) < 1e-6 and all(abs(d - 6.0) < 1e-6 for d in got)
+    got = fit_durations([None, 4, None], 12.0)
+    assert abs(sum(got) - 12.0) < 1e-6
+    got = fit_durations([1, 1, 20], 10.0)
+    assert abs(sum(got) - 10.0) < 1e-6 and min(got) >= 2.0  # no scene shorter than 2 s
+
+
+def test_vision_critic_says_a_beach_is_not_underwater():
+    """Real local vision model (qwen3-vl through Ollama) on a real painting from the failed run."""
+    from PIL import Image
+    from opencinema.render.sdxl_stills import free_comfy_vram, free_ollama_vram, vision_available, vision_check
+
+    if not vision_available():
+        pytest.skip("No local vision model in Ollama")
+    img = Image.open(ROOT / "tests" / "fixtures" / "surface_disc_on_beach.jpg")
+    free_comfy_vram()  # as paint_scenes does: SDXL off the card before the vision model loads
+    try:
+        res = vision_check(img, ocean_scene("Alex and Morgan find an ancient alien disc in the debris."), {"characters": DIVERS})
+    finally:
+        free_ollama_vram()  # don't leave 3 GB on the card for the next test
+    assert res["available"] is True
+    assert "not underwater" in res["issues"], res
+    assert "no people" in res["issues"], res  # there's no one in this picture
+
+
+def test_vision_critic_accepts_a_real_underwater_painting():
+    """The other half: it must say yes to a picture that is underwater, not refuse everything."""
+    from PIL import Image
+    from opencinema.render.sdxl_stills import free_comfy_vram, free_ollama_vram, vision_available, vision_check
+
+    if not vision_available():
+        pytest.skip("No local vision model in Ollama")
+    img = Image.open(ROOT / "tests" / "fixtures" / "submarine_underwater.jpg")
+    free_comfy_vram()
+    try:
+        res = vision_check(img, ocean_scene("A small submarine arrives with its searchlights on."), {"characters": DIVERS})
+    finally:
+        free_ollama_vram()
+    assert res["available"] is True and res["issues"] == [], res
+
+
+def test_paint_scenes_repaints_until_the_picture_matches(monkeypatch):
+    """The loop around the painter: a vision failure leads to a stronger prompt and a new seed."""
+    from PIL import Image
+    from opencinema.render import sdxl_stills as s
+
+    painted = []
+
+    def fake_paint(prompt, negative=s.NEGATIVE, seed=0, steps=28, **_):
+        painted.append((prompt, negative, seed))
+        return Image.effect_noise((64, 64), 80).convert("RGB")
+
+    verdicts = iter([["not underwater"], []])
+    monkeypatch.setattr(s, "sdxl_available", lambda: {"available": True})
+    monkeypatch.setattr(s, "free_ollama_vram", lambda: [])
+    monkeypatch.setattr(s, "free_comfy_vram", lambda: True)
+    monkeypatch.setattr(s, "paint", fake_paint)
+    monkeypatch.setattr(s, "vision_check", lambda img, sc, pr: {"available": True, "issues": next(verdicts), "answers": {}})
+    proj = {"project_id": "p", "characters": DIVERS, "scenes": [ocean_scene("A small submarine arrives.")]}
+    out = s.paint_scenes(proj, max_tries=3)
+    assert len(painted) == 2  # repainted once, then accepted
+    assert painted[0][2] != painted[1][2]  # new seed
+    assert "(underwater" in painted[1][0] and "(underwater" not in painted[0][0]  # weighted harder
+    assert "beach" in painted[0][1]  # the ocean negative is used
+    assert out[0].critic[-1]["ok"] and out[0].critic[0]["issues"] == ["not underwater"]
