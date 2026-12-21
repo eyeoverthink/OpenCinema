@@ -502,3 +502,31 @@ def test_paint_scenes_repaints_until_the_picture_matches(monkeypatch):
     assert "(underwater" in painted[1][0] and "(underwater" not in painted[0][0]  # weighted harder
     assert "beach" in painted[0][1]  # the ocean negative is used
     assert out[0].critic[-1]["ok"] and out[0].critic[0]["issues"] == ["not underwater"]
+    assert out[0].critic[-1]["verified"] is True
+
+
+def test_report_says_which_scenes_the_vision_model_never_checked(monkeypatch):
+    """Vision fails open (the film still renders), but the report must not pass that off as verified."""
+    from PIL import Image
+    from opencinema.render import sdxl_stills as s
+
+    monkeypatch.setattr(s, "sdxl_available", lambda: {"available": True})
+    monkeypatch.setattr(s, "free_ollama_vram", lambda: [])
+    monkeypatch.setattr(s, "free_comfy_vram", lambda: True)
+    monkeypatch.setattr(s, "paint", lambda *a, **k: Image.effect_noise((64, 64), 80).convert("RGB"))
+    monkeypatch.setattr(s, "vision_check", lambda img, sc, pr: {"available": False, "issues": [], "answers": {}, "error": "ReadTimeout"})
+    gray = {"id": "S02", "scene": "1", "scene_description": "A gray test card.", "world": {"environment": "gray_asset_stage"}}
+    proj = {"project_id": "p", "characters": [], "scenes": [ocean_scene("A small submarine arrives."), gray]}
+    rep = s.reports(s.paint_scenes(proj, max_tries=3))
+    assert rep[0]["critic"]["ok"] is True and rep[0]["critic"]["verified"] is False  # rendered, but unverified
+    assert rep[1]["critic"]["verified"] is None  # nothing to ask about this world
+    summary = s.vision_summary(rep)
+    assert summary == {"verified": [], "unverified": ["S01"], "not_checkable": ["S02"]}
+
+
+def test_duration_minimum_is_kept_or_the_shortfall_is_reported():
+    from opencinema.crew import fit_durations
+
+    with pytest.raises(ValueError):
+        fit_durations([5, 5, 5, 5, 5], 6.0)  # 5 scenes can't each last 2 s in 6 s
+    assert fit_durations([5, 5, 5, 5, 5], 6.0, minimum=1.0) == pytest.approx([1.2] * 5)

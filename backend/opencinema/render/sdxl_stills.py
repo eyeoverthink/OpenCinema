@@ -338,8 +338,14 @@ def paint_scenes(project: dict[str, Any], steps: int = 28, base_seed: int | None
         still = []
         for i in pending:
             img, entry = fresh[i]
-            if entry["ok"] and scene_checks(scenes[i], project):
+            checks = scene_checks(scenes[i], project)
+            # verified: True = the vision model looked; False = it should have but couldn't (or the pixel
+            # check failed first); None = nothing to ask about this world. Vision fails open, so a render
+            # still finishes, but the report never passes an unchecked scene off as checked.
+            entry["verified"] = False if checks else None
+            if entry["ok"] and checks:
                 v = vision_check(img, scenes[i], project)
+                entry["verified"] = bool(v["available"])
                 entry["vision"] = v.get("answers", {}) if v["available"] else f"unavailable ({v.get('error', 'no model')})"
                 entry["issues"] = entry["issues"] + v["issues"]
                 entry["ok"] = not entry["issues"]
@@ -477,6 +483,15 @@ def reports(scenes: list[PaintedScene]) -> list[dict[str, Any]]:
              "critic": chosen(s), "repaints": len(s.critic) - 1} for s in scenes]
 
 
+def vision_summary(paintings: list[dict[str, Any]]) -> dict[str, list[str]]:
+    """Which scenes the vision model checked, which it couldn't, and which had nothing to check."""
+    out: dict[str, list[str]] = {"verified": [], "unverified": [], "not_checkable": []}
+    for p in paintings:
+        v = p["critic"].get("verified")
+        out["verified" if v is True else "unverified" if v is False else "not_checkable"].append(p["scene_id"])
+    return out
+
+
 __all__ = ["PaintError", "sdxl_available", "paint", "paint_scenes", "camera_window", "view", "StillsRenderer", "reports", "critique",
            "scene_prompt", "scene_negative", "scene_checks", "cast_in_scene", "vision_available", "vision_check",
-           "free_comfy_vram", "free_ollama_vram", "ENV_LOOK", "math"]
+           "free_comfy_vram", "free_ollama_vram", "vision_summary", "ENV_LOOK", "math"]

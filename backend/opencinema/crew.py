@@ -115,11 +115,14 @@ def validate_project(project: MovieProject) -> dict[str, Any]:
 
 def fit_durations(raw: list[Any], total: float, minimum: float = 2.0) -> list[float]:
     """Scene lengths that add up to `total`, keeping the writer's proportions; none shorter than `minimum`.
-    Missing or unreadable lengths count as an average scene."""
+    Missing or unreadable lengths count as an average scene. If `total` can't give every scene `minimum`,
+    it raises ValueError rather than quietly breaking the promise: the caller chooses a smaller minimum."""
     n = len(raw)
     if n == 0:
         return []
     total = float(total)
+    if total < minimum * n - 1e-9:
+        raise ValueError(f"{n} scenes can't each last {minimum:g} s in {total:g} s.")
     if total <= minimum * n:
         return [total / n] * n
     vals: list[float | None] = []
@@ -357,7 +360,11 @@ class ProductionCrew:
         scenes: list[SceneSpec] = []
         raw_scenes = story["scenes"]
         # the writer's lengths are a guide; the film must last as long as asked (it gave 5 x 5 s for 30 s)
-        scene_lengths = fit_durations([sr.get("duration") for sr in raw_scenes], duration_s)
+        # 2 s per scene, unless a very short film has more scenes than that allows: then equal shares, said in the log
+        min_len = min(2.0, float(duration_s) / max(1, len(raw_scenes)))
+        if min_len < 2.0:
+            self._log(pid, "Director", "running", f"{len(raw_scenes)} scenes in {duration_s:g} s: each gets {min_len:.2f} s (under the usual 2 s).")
+        scene_lengths = fit_durations([sr.get("duration") for sr in raw_scenes], duration_s, minimum=min_len)
         for i, sr in enumerate(raw_scenes):
             move_id = move_seq[i % len(move_seq)]
             move = get_camera_move(move_id)

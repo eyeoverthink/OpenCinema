@@ -219,6 +219,9 @@ def make_short(ctx: McpContext, args: dict[str, Any]) -> dict[str, Any]:
         out["engine"] = render["engine"]
         if render.get("paintings"):
             out["paintings"] = [{k: p[k] for k in ("scene_id", "move", "still_url", "repaints")} | {"critic": p["critic"]} for p in render["paintings"]]
+            from .render.sdxl_stills import vision_summary
+
+            out["vision"] = vision_summary(render["paintings"])  # checked vs couldn't check, never blurred
         out["mp4"] = {k: render[k] for k in ("output_path", "download_url", "srt_url", "duration_s", "width", "height", "fps", "size_bytes", "tts_lines")}
         out["open_in_studio"] = f"http://127.0.0.1:8000{render['download_url']}"
     return out
