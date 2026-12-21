@@ -123,7 +123,7 @@ def test_http_mcp_lists_and_calls_tools(client: TestClient):
     assert init["result"]["protocolVersion"] == "2025-06-18"
     assert client.post("/mcp", json={"jsonrpc": "2.0", "method": "notifications/initialized"}, headers=auth).status_code == 202
     tools = client.post("/mcp", json=_rpc(2, "tools/list"), headers=auth).json()["result"]["tools"]
-    assert len(tools) == 11
+    assert len(tools) == 12
     vault = client.post("/mcp", json=_rpc(3, "tools/call", {"name": "opencinema_camera_vault", "arguments": {"category": "Specials"}}), headers=auth).json()
     assert json.loads(vault["result"]["content"][0]["text"])["count"] == 6
     bad = client.post("/mcp", json=_rpc(4, "tools/call", {"name": "opencinema_sandbox_eval", "arguments": {"expression": "9**9**9"}}), headers=auth).json()
@@ -199,3 +199,40 @@ def test_frame_session_and_blender_limits(client: TestClient):
 def test_bad_project_id_over_http_is_400(client: TestClient):
     r = client.post("/api/parse-scene", json={"project_id": "..\\..\\x", "scene": "S", "duration": 4})
     assert r.status_code == 400
+
+
+# ── One call from an idea to an MP4 ───────────────────────────────────────────
+
+def test_make_short_over_http_mcp_renders_a_real_mp4(client: TestClient):
+    from main import mcp_token
+    from opencinema.render.compositor import find_ffprobe
+
+    auth = {"Authorization": f"Bearer {mcp_token()}"}
+    args = {"prompt": "A lighthouse keeper hears a signal from under the sea.", "duration_s": 3,
+            "use_ollama": False, "width": 320, "height": 180}
+    reply = client.post("/mcp", json=_rpc(9, "tools/call", {"name": "opencinema_make_short", "arguments": args}), headers=auth).json()
+    assert reply["result"]["isError"] is False, reply
+    out = json.loads(reply["result"]["content"][0]["text"])
+    assert out["scenes"] >= 1 and len(out["critic"]) == out["scenes"]
+    mp4 = Path(out["mp4"]["output_path"])
+    assert mp4.is_file() and mp4.stat().st_size > 1000
+    probe = subprocess.run([find_ffprobe(), "-v", "error", "-show_entries", "stream=codec_type,width,height",
+                            "-of", "json", str(mp4)], capture_output=True, text=True, timeout=60)
+    streams = json.loads(probe.stdout)["streams"]
+    video = next(s for s in streams if s["codec_type"] == "video")
+    assert (video["width"], video["height"]) == (320, 180)
+    assert any(s["codec_type"] == "audio" for s in streams)
+    client.delete(f"/api/projects/{out['project_id']}")
+
+
+@pytest.mark.parametrize("args", [
+    {"prompt": ""},
+    {"prompt": "x", "duration_s": 600},
+    {"prompt": "x", "width": 8000},
+])
+def test_make_short_refuses_bad_requests(client: TestClient, args: dict):
+    from main import mcp_token
+
+    reply = client.post("/mcp", json=_rpc(10, "tools/call", {"name": "opencinema_make_short", "arguments": args}),
+                        headers={"Authorization": f"Bearer {mcp_token()}"}).json()
+    assert reply["result"]["isError"] is True

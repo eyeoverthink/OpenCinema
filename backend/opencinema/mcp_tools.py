@@ -134,12 +134,81 @@ TOOLS: list[dict[str, Any]] = [
             "required": ["expression"],
         },
     },
+    {
+        "name": "opencinema_make_short",
+        "description": (
+            "One call from an idea to a finished MP4: the 6-agent crew writes and plans the project, the Critic "
+            "checks a frame of every scene and auto-corrects lighting and camera, then it renders an MP4 with "
+            "dialogue, music and subtitles. Returns the project_id, the MP4 path and URL, and the Critic's report. "
+            "Takes about 1-3 minutes for a 10-second short."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "prompt": {"type": "string", "description": "What the short is about."},
+                "duration_s": {"type": "number", "default": 10, "minimum": 2, "maximum": 60},
+                "environment": {"type": "string", "description": "Optional, e.g. deep_ocean; detected from the prompt if left out."},
+                "use_ollama": {"type": "boolean", "default": True, "description": "Write with the local Ollama crew; false uses the built-in templates (fast, offline)."},
+                "width": {"type": "integer", "default": 640, "minimum": 16, "maximum": 1920},
+                "height": {"type": "integer", "default": 360, "minimum": 16, "maximum": 1080},
+                "render": {"type": "boolean", "default": True, "description": "false: plan and check only, no MP4."},
+            },
+            "required": ["prompt"],
+        },
+    },
 ]
+
+MAKE_SHORT_MAX_S = 60.0
+
+
+def make_short(ctx: McpContext, args: dict[str, Any]) -> dict[str, Any]:
+    prompt = str(args.get("prompt") or "").strip()
+    if not prompt or len(prompt) > 4000:
+        raise ValueError("prompt is required (up to 4000 characters).")
+    duration = float(args.get("duration_s", 10))
+    if not (2.0 <= duration <= MAKE_SHORT_MAX_S):
+        raise ValueError(f"duration_s must be between 2 and {MAKE_SHORT_MAX_S:g} for a short.")
+    width, height = int(args.get("width", 640)), int(args.get("height", 360))
+    if not (16 <= width <= 1920 and 16 <= height <= 1080):
+        raise ValueError("A short renders at up to 1920x1080.")
+
+    proj = ctx.crew.run_pipeline(
+        prompt=prompt,
+        duration_s=duration,
+        environment=args.get("environment"),
+        use_ollama=bool(args.get("use_ollama", True)),
+    )
+    critic = []
+    for scene in proj.scenes:
+        mid = scene.start_s + scene.duration * 0.5
+        frame = render_frame_pil(proj.model_dump(), mid, width=480, height=270, show_hud=False, show_subtitles=False)
+        report = ctx.crew.inspect_scene_frame(proj, scene.id, frame, auto_correct=True)
+        critic.append({k: report[k] for k in ("scene_id", "score", "issues", "auto_corrected")})
+    ctx.db.save_project(proj.model_dump())  # keep the Critic's corrections
+
+    out: dict[str, Any] = {
+        "project_id": proj.project_id,
+        "title": proj.title,
+        "logline": proj.logline,
+        "scenes": len(proj.scenes),
+        "validation": proj.validation,
+        "critic": critic,
+    }
+    if args.get("render", True):
+        render = render_project_mp4(
+            proj.model_dump(), width=width, height=height, max_duration_s=duration,
+            exports_dir=ctx.exports_dir, renders_dir=ctx.renders_dir,
+        )
+        out["mp4"] = {k: render[k] for k in ("output_path", "download_url", "srt_url", "duration_s", "width", "height", "fps", "size_bytes", "tts_lines")}
+        out["open_in_studio"] = f"http://127.0.0.1:8000{render['download_url']}"
+    return out
 
 
 def handle_tool_call(ctx: McpContext, name: str, args: dict[str, Any]) -> Any:
     if "project_id" in args:
         args = {**args, "project_id": check_project_id(args["project_id"])}
+    if name == "opencinema_make_short":
+        return make_short(ctx, args)
     if name == "opencinema_generate_movie":
         p = ctx.crew.run_pipeline(
             prompt=args["prompt"],
