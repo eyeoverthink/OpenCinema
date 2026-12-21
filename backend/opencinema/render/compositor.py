@@ -21,6 +21,13 @@ from .software_3d import render_frame_pil
 _FRAME_SESSIONS: dict[str, dict[str, Any]] = {}
 
 
+def OUTPUT_LENGTH(seconds: float) -> list[str]:
+    """End the output at an exact length instead of `-shortest`. With ffmpeg 9, `-shortest` plus a
+    subtitle stream plus the loudnorm audio filter waits forever at the end (reproduced: a 20 s
+    1080p trailer hung for an hour, and even 320x180 hangs). `-t` gives the same length with no wait."""
+    return ["-t", f"{max(0.04, float(seconds)):.3f}"]
+
+
 def find_ffmpeg() -> str | None:
     return shutil.which("ffmpeg")
 
@@ -107,7 +114,7 @@ def render_project_mp4(
         ]
         if srt_count > 0:
             cmd += ["-c:s", "mov_text", "-metadata:s:s:0", "language=eng"]
-        cmd += ["-shortest", "-movflags", "+faststart", str(out_path)]
+        cmd += OUTPUT_LENGTH(dur_s) + ["-movflags", "+faststart", str(out_path)]
         subprocess.run(cmd, check=True, capture_output=True)
         used_engine = "blender_cycles"
     else:
@@ -131,7 +138,7 @@ def render_project_mp4(
         ]
         if srt_count > 0:
             cmd += ["-c:s", "mov_text", "-metadata:s:s:0", "language=eng"]
-        cmd += ["-shortest", "-movflags", "+faststart", str(out_path)]
+        cmd += OUTPUT_LENGTH(dur_s) + ["-movflags", "+faststart", str(out_path)]
 
         # ffmpeg's messages go to a file, never to an unread pipe: with stderr=PIPE left unread while
         # frames were written to stdin, ffmpeg filled the pipe with progress lines, stopped reading
@@ -257,7 +264,7 @@ def finish_frame_session(session_id: str, enable_tts: bool = True) -> dict[str, 
     ]
     if srt_count > 0:
         cmd += ["-c:s", "mov_text", "-metadata:s:s:0", "language=eng"]
-    cmd += ["-shortest", "-movflags", "+faststart", str(out_path)]
+    cmd += OUTPUT_LENGTH(dur_s) + ["-movflags", "+faststart", str(out_path)]
 
     res = subprocess.run(cmd, capture_output=True, text=True)
     if res.returncode != 0:

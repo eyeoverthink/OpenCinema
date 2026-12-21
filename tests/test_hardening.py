@@ -279,3 +279,36 @@ def test_render_does_not_deadlock_when_ffmpeg_talks_a_lot(tmp_path: Path, monkey
         pytest.fail("render deadlocked: ffmpeg's unread stderr filled the pipe")
     assert "e" not in result, result.get("e")
     assert Path(result["r"]["output_path"]).stat().st_size > 1000
+
+
+def test_encode_with_subtitles_and_loudnorm_finishes(tmp_path: Path):
+    """ffmpeg 9 hangs at the end with -shortest + a subtitle stream + loudnorm (a 20 s 1080p trailer
+    hung for an hour; reproduced here at 320x180). The compositor now ends the output with -t."""
+    from opencinema.render import compositor
+
+    wav, srt, out = tmp_path / "a.wav", tmp_path / "s.srt", tmp_path / "o.mp4"
+    subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=220:duration=20:sample_rate=48000", "-ac", "2", str(wav)], check=True)
+    srt.write_text("1\n00:00:05,250 --> 00:00:14,850\nNarrator: a line.\n", encoding="utf-8")
+    gen = subprocess.Popen(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=24", "-t", "20",
+                            "-f", "rawvideo", "-pix_fmt", "rgb24", "-"], stdout=subprocess.PIPE)
+    enc = subprocess.Popen(["ffmpeg", "-nostats", "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", "320x180", "-r", "24",
+                            "-i", "-", "-i", str(wav), "-i", str(srt), "-vf", "format=yuv420p", "-c:v", "libx264", "-preset", "fast",
+                            "-c:a", "aac", "-af", "loudnorm=I=-14:TP=-1.5:LRA=11", "-c:s", "mov_text"]
+                           + compositor.OUTPUT_LENGTH(20) + ["-movflags", "+faststart", str(out)],
+                           stdin=gen.stdout, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    gen.stdout.close()
+    try:
+        assert enc.wait(timeout=90) == 0
+    except subprocess.TimeoutExpired:
+        enc.kill(); gen.kill()
+        pytest.fail("ffmpeg hung at the end of the encode")
+    gen.wait()
+    probe = json.loads(subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration:stream=codec_type", "-of", "json", str(out)],
+                                      capture_output=True, text=True).stdout)
+    assert abs(float(probe["format"]["duration"]) - 20) < 0.2
+    assert {s["codec_type"] for s in probe["streams"]} == {"video", "audio", "subtitle"}
+
+
+def test_compositor_never_uses_shortest():
+    src = (BACKEND / "opencinema" / "render" / "compositor.py").read_text(encoding="utf-8")
+    assert '"-shortest"' not in src
