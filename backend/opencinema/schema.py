@@ -15,10 +15,11 @@ Pydantic v2 schema + normalizer that seamlessly accepts BOTH:
 
 from __future__ import annotations
 
+import re
 import uuid
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from .asset_sheets import generate_asset_sheet
 from .camera_vault import (
@@ -148,12 +149,29 @@ class SceneSpec(BaseModel):
     combined_prompt: str = ""
 
 
+_PROJECT_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
+_WINDOWS_DEVICE_NAMES = {"con", "prn", "aux", "nul", *(f"com{i}" for i in range(1, 10)), *(f"lpt{i}" for i in range(1, 10))}
+
+
+def check_project_id(value: Any) -> str:
+    """project_id becomes part of file names, so it must be a plain slug: no paths, no device names."""
+    pid = str(value) if value is not None else ""
+    if not _PROJECT_ID.fullmatch(pid) or pid.lower() in _WINDOWS_DEVICE_NAMES:
+        raise ValueError("project_id must be 1-64 letters, digits, '_' or '-', starting with a letter or digit.")
+    return pid
+
+
 class MovieProject(BaseModel):
     schema_version: Literal["opencinema/v1"] = "opencinema/v1"
     project_id: str = Field(default_factory=lambda: f"oc_{uuid.uuid4().hex[:8]}")
     title: str = "OpenCinema Production"
     logline: str = ""
-    fps: int = 24
+    fps: int = Field(default=24, ge=1, le=60)
+
+    @field_validator("project_id")
+    @classmethod
+    def _plain_project_id(cls, v: str) -> str:
+        return check_project_id(v)
     resolution: Literal["720p", "1080p", "4k", "8k"] = "1080p"
     grade_preset: Literal["neutral_rec709", "slog3_to_rec709", "cool_cinema", "warm_film"] = "cool_cinema"
     total_duration_s: float = 10.0
@@ -345,6 +363,10 @@ def normalize_scene_language(raw: dict[str, Any]) -> MovieProject:
     JSON object (like the user's Underwater Discovery example) and returns a fully
     populated, validated MovieProject with baked 3D camera keyframes & physics.
     """
+    if not isinstance(raw, dict):
+        raise ValueError("A scene or project must be a JSON object.")
+    if "project_id" in raw:
+        check_project_id(raw["project_id"])
     if raw.get("schema_version") == "opencinema/v1" and isinstance(raw.get("scenes"), list):
         proj = MovieProject.model_validate(raw)
         if not proj.objects:

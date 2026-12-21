@@ -1,0 +1,201 @@
+"""
+Hardening tests for OpenCinema: each one reproduces a real attack or failure seen in the
+v0.1 code before it was fixed (sandbox denial of service, path traversal through
+project_id, cross-site requests, DNS rebinding, unbounded renders) and checks the fix.
+Every test runs against real code: real subprocesses, real FastAPI app, no mocks.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+import textwrap
+from pathlib import Path
+
+import pytest
+from fastapi.testclient import TestClient
+
+ROOT = Path(__file__).resolve().parents[1]
+BACKEND = ROOT / "backend"
+if str(BACKEND) not in sys.path:
+    sys.path.insert(0, str(BACKEND))
+
+from opencinema.sandbox import CodeSandbox, SandboxViolationError  # noqa: E402
+from opencinema.schema import normalize_scene_language  # noqa: E402
+
+LOCAL = "http://127.0.0.1"
+
+
+# ── 1. Math sandbox: no denial of service ─────────────────────────────────────
+
+DOS_EXPRESSIONS = [
+    "9**9**9",               # exponent is not a constant, so v0.1's cap never applied
+    "pow(9, 999999999)",     # pow() was never capped
+    "(9**99)**99**99",
+    "'a' * 999999999",       # string repetition
+    "[0] * 999999999",       # list repetition
+    "10**99999",             # huge constant exponent beyond the cap
+]
+
+
+@pytest.mark.parametrize("expr", DOS_EXPRESSIONS)
+def test_sandbox_rejects_or_bounds_runaway_expressions_quickly(expr: str):
+    """Runs in a child process with a deadline: before the fix these hung or ate memory."""
+    code = textwrap.dedent(
+        f"""
+        import sys; sys.path.insert(0, {str(BACKEND)!r})
+        from opencinema.sandbox import CodeSandbox, SandboxViolationError
+        try:
+            v = CodeSandbox.eval_expression({expr!r})
+            print("VALUE", type(v).__name__, len(str(v)) if isinstance(v, (int, str, list)) else v)
+        except SandboxViolationError as e:
+            print("BLOCKED", e)
+        """
+    )
+    proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=10)
+    assert proc.returncode == 0, proc.stderr
+    assert proc.stdout.startswith("BLOCKED"), proc.stdout
+
+
+def test_sandbox_math_still_works():
+    assert CodeSandbox.eval_expression("sin(0) + 7") == 7.0
+    assert CodeSandbox.eval_expression("2**10") == 1024
+    assert CodeSandbox.eval_expression("pow(2, 0.5)") == pytest.approx(2 ** 0.5)
+    assert CodeSandbox.eval_expression("lerp(0, 10, t)", {"t": 0.25}) == 2.5
+    assert CodeSandbox.eval_expression("clamp(x * 3, 0, 1)", {"x": 0.5}) == 1.0
+
+
+def test_sandbox_math_errors_are_violations_not_crashes():
+    for expr in ("1/0", "log(0)", "sqrt(-1)", "exp(1e6)"):
+        with pytest.raises(SandboxViolationError):
+            CodeSandbox.eval_expression(expr)
+
+
+# ── 2. project_id can't walk out of the exports folder ────────────────────────
+
+BAD_IDS = ["..\\..\\escape", "../../escape", "C:\\Windows\\x", "a/b", "x" * 200, "", "con"]
+
+
+@pytest.mark.parametrize("bad", BAD_IDS)
+def test_project_id_must_be_a_plain_slug(bad: str):
+    with pytest.raises(ValueError):
+        normalize_scene_language({"project_id": bad, "scene": "S", "duration": 4})
+
+
+def test_mcp_blender_export_cannot_write_outside_exports(tmp_path: Path):
+    """Reproduced on v0.1: a full opencinema/v1 project kept project_id='x\\..\\..\\..\\..\\escaped',
+    then export_blender wrote escaped.py two folders above exports (a .py in Startup runs at login)."""
+    base = tmp_path / "a" / "b"
+    env = {**os.environ, "OPENCINEMA_DATA_DIR": str(base / "data"), "OPENCINEMA_EXPORTS_DIR": str(base / "exports")}
+    pid = "x\\..\\..\\..\\..\\escaped"
+    project = {"schema_version": "opencinema/v1", "project_id": pid, "title": "T", "scenes": [{"id": "S01", "title": "s", "duration": 4}]}
+    msgs = [
+        {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}},
+        {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "opencinema_parse_scene", "arguments": {"scene_json": project}}},
+        {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "opencinema_export_blender", "arguments": {"project_id": pid}}},
+    ]
+    proc = subprocess.run([sys.executable, str(BACKEND / "mcp_server.py")], input="\n".join(json.dumps(m) for m in msgs) + "\n",
+                          capture_output=True, text=True, timeout=60, env=env)
+    assert list(tmp_path.rglob("*escaped*")) == [], "a file was written from the attacker's project_id"
+    replies = {r["id"]: r for r in (json.loads(line) for line in proc.stdout.splitlines() if line.strip())}
+    assert replies[2]["result"]["isError"] is True
+    assert replies[3]["result"]["isError"] is True
+
+
+# ── MCP over HTTP ─────────────────────────────────────────────────────────────
+
+def _rpc(i: int, method: str, params: dict | None = None) -> dict:
+    return {"jsonrpc": "2.0", "id": i, "method": method, "params": params or {}}
+
+
+def test_http_mcp_needs_the_token(client: TestClient):
+    assert client.post("/mcp", json=_rpc(1, "tools/list")).status_code == 401
+    assert client.post("/mcp", json=_rpc(1, "tools/list"), headers={"Authorization": "Bearer wrong"}).status_code == 401
+
+
+def test_http_mcp_lists_and_calls_tools(client: TestClient):
+    from main import mcp_token
+
+    auth = {"Authorization": f"Bearer {mcp_token()}"}
+    init = client.post("/mcp", json=_rpc(1, "initialize", {"protocolVersion": "2025-06-18"}), headers=auth).json()
+    assert init["result"]["protocolVersion"] == "2025-06-18"
+    assert client.post("/mcp", json={"jsonrpc": "2.0", "method": "notifications/initialized"}, headers=auth).status_code == 202
+    tools = client.post("/mcp", json=_rpc(2, "tools/list"), headers=auth).json()["result"]["tools"]
+    assert len(tools) == 11
+    vault = client.post("/mcp", json=_rpc(3, "tools/call", {"name": "opencinema_camera_vault", "arguments": {"category": "Specials"}}), headers=auth).json()
+    assert json.loads(vault["result"]["content"][0]["text"])["count"] == 6
+    bad = client.post("/mcp", json=_rpc(4, "tools/call", {"name": "opencinema_sandbox_eval", "arguments": {"expression": "9**9**9"}}), headers=auth).json()
+    assert bad["result"]["isError"] is True
+
+
+def test_http_mcp_refuses_web_pages(client: TestClient):
+    from main import mcp_token
+
+    r = client.post("/mcp", json=_rpc(1, "tools/list"), headers={"Authorization": f"Bearer {mcp_token()}", "Origin": "http://127.0.0.1:5173"})
+    assert r.status_code == 403
+
+
+# ── 3. The HTTP API only answers this PC's own pages ──────────────────────────
+
+@pytest.fixture(scope="module")
+def client():
+    from main import app
+
+    return TestClient(app, base_url=LOCAL)
+
+
+def test_cross_site_page_cannot_use_the_api(client: TestClient):
+    """v0.1 sent Access-Control-Allow-Origin for any site, with credentials."""
+    pre = client.options("/api/projects", headers={"Origin": "https://evil.example", "Access-Control-Request-Method": "POST"})
+    assert pre.headers.get("access-control-allow-origin") != "https://evil.example"
+    r = client.post("/api/sandbox/eval", json={"expression": "1+1"}, headers={"Origin": "https://evil.example"})
+    assert r.status_code == 403
+
+
+def test_own_pages_still_work(client: TestClient):
+    for origin in ("http://127.0.0.1:8000", "http://localhost:8000", "http://127.0.0.1:5173", "http://localhost:5173"):
+        r = client.post("/api/sandbox/eval", json={"expression": "1+1"}, headers={"Origin": origin})
+        assert r.status_code == 200, origin
+    assert client.get("/api/health").status_code == 200  # tools and scripts send no Origin
+
+
+def test_dns_rebinding_host_is_refused():
+    from main import app
+
+    rebound = TestClient(app, base_url="http://attacker.example")
+    assert rebound.get("/api/projects").status_code == 400
+
+
+def test_websocket_refuses_foreign_origin(client: TestClient):
+    with pytest.raises(Exception):
+        with client.websocket_connect("ws://127.0.0.1/ws/events", headers={"Origin": "https://evil.example"}) as ws:
+            ws.receive_text()
+
+
+# ── 4. Renders and uploads have limits ────────────────────────────────────────
+
+@pytest.mark.parametrize("body", [
+    {"width": 100000, "height": 360},
+    {"width": 640, "height": 100000},
+    {"fps": 100000},
+    {"max_duration_s": 1e9},
+])
+def test_render_request_limits(client: TestClient, body: dict):
+    pid = client.post("/api/parse-scene", json={"scene": "Limits", "duration": 4}).json()["project"]["project_id"]
+    r = client.post(f"/api/projects/{pid}/render/mp4", json=body)
+    assert r.status_code == 422, r.text
+    client.delete(f"/api/projects/{pid}")
+
+
+def test_frame_session_and_blender_limits(client: TestClient):
+    assert client.post("/api/render/session/start", json={"project": {}, "width": 99999, "height": 720}).status_code == 422
+    pid = client.post("/api/parse-scene", json={"scene": "Limits", "duration": 4}).json()["project"]["project_id"]
+    assert client.post(f"/api/projects/{pid}/export/blender", json={"samples": 10_000_000}).status_code == 422
+    client.delete(f"/api/projects/{pid}")
+
+
+def test_bad_project_id_over_http_is_400(client: TestClient):
+    r = client.post("/api/parse-scene", json={"project_id": "..\\..\\x", "scene": "S", "duration": 4})
+    assert r.status_code == 400

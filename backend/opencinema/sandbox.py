@@ -159,6 +159,48 @@ ALLOWED_NODES = (
 )
 
 MAX_AST_NODES = 200
+MAX_INT_BITS = 4096  # about 1,233 digits: far beyond any curve or offset, far below a memory blow-up
+MAX_EXPONENT = 100
+
+
+def _safe_pow(base: Any, exp: Any) -> Any:
+    """`**` and pow(): v0.1 capped only literal exponents, so 9**9**9 or pow(9, 10**9) ran forever."""
+    if isinstance(base, bool) or isinstance(exp, bool) or not isinstance(base, (int, float)) or not isinstance(exp, (int, float)):
+        raise SandboxViolationError("Powers take numbers only.")
+    if abs(exp) > MAX_EXPONENT:
+        raise SandboxViolationError(f"Exponent magnitude capped at {MAX_EXPONENT}.")
+    if isinstance(base, int) and isinstance(exp, int):
+        if exp >= 0 and base.bit_length() * exp > MAX_INT_BITS:
+            raise SandboxViolationError("Result too large.")
+        return base**exp
+    try:
+        return math.pow(float(base), float(exp))
+    except (OverflowError, ValueError) as exc:
+        raise SandboxViolationError(f"Math error: {exc}") from exc
+
+
+def _safe_mul(a: Any, b: Any) -> Any:
+    """`*` on numbers only: v0.1 let [0]*999999999 or 'a'*999999999 eat all memory."""
+    for v in (a, b):
+        if not isinstance(v, (int, float)):
+            raise SandboxViolationError("Multiplication takes numbers only.")
+    if isinstance(a, int) and isinstance(b, int) and a.bit_length() + b.bit_length() > MAX_INT_BITS:
+        raise SandboxViolationError("Result too large.")
+    return a * b
+
+
+SAFE_MATH_FUNCS["pow"] = _safe_pow
+
+
+class _GuardOps(ast.NodeTransformer):
+    """After validation: route every ** and * through the guarded functions above."""
+
+    def visit_BinOp(self, node: ast.BinOp) -> ast.AST:
+        self.generic_visit(node)
+        guard = {ast.Pow: "_oc_pow", ast.Mult: "_oc_mul"}.get(type(node.op))
+        if guard is None:
+            return node
+        return ast.copy_location(ast.Call(func=ast.Name(id=guard, ctx=ast.Load()), args=[node.left, node.right], keywords=[]), node)
 
 
 class CodeSandbox:
@@ -190,6 +232,10 @@ class CodeSandbox:
                 raise SandboxViolationError("Attribute access is forbidden inside the math sandbox.")
             if not isinstance(node, ALLOWED_NODES):
                 raise SandboxViolationError(f"Disallowed AST node: {type(node).__name__}")
+            if isinstance(node, ast.Constant) and (
+                isinstance(node.value, bool) is False and not isinstance(node.value, (int, float))
+            ):
+                raise SandboxViolationError("Only numeric constants are allowed.")
             if isinstance(node, ast.Name):
                 if node.id.startswith("_"):
                     raise SandboxViolationError(f"Private identifier '{node.id}' is forbidden.")
@@ -212,6 +258,17 @@ class CodeSandbox:
             for k, v in context.items():
                 if not str(k).startswith("_") and isinstance(v, (int, float, bool)):
                     env[str(k)] = v
+        env["_oc_pow"] = _safe_pow
+        env["_oc_mul"] = _safe_mul
+        guarded = ast.fix_missing_locations(_GuardOps().visit(tree))
         # Execute compiled AST with zero builtins
-        code_obj = compile(tree, "<opencinema-sandbox>", "eval")
-        return eval(code_obj, {"__builtins__": {}}, env)
+        code_obj = compile(guarded, "<opencinema-sandbox>", "eval")
+        try:
+            value = eval(code_obj, {"__builtins__": {}}, env)
+        except SandboxViolationError:
+            raise
+        except (ArithmeticError, ValueError, TypeError) as exc:
+            raise SandboxViolationError(f"Math error: {exc}") from exc
+        if isinstance(value, int) and not isinstance(value, bool) and value.bit_length() > MAX_INT_BITS:
+            raise SandboxViolationError("Result too large.")
+        return value
