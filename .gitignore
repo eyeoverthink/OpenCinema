@@ -1,0 +1,16 @@
+# Python & Node artifacts
+node_modules/
+__pycache__/
+*.pyc
+.pytest_cache/
+frontend/dist/
+frontend/node_modules/
+
+# Local runtime state & generated media
+data/
+exports/
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+.env
