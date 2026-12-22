@@ -6,6 +6,7 @@ Outputs verified H.264 Rec.709 (bt709 TV range) MP4 + AAC -14 LUFS audio
 
 from __future__ import annotations
 
+import re
 import shutil
 import subprocess
 import uuid
@@ -91,9 +92,10 @@ def render_project_mp4(
 
     # SDXL stills: one real painting per scene from ComfyUI, moved by the scene's camera move.
     paintings: list[dict[str, Any]] = []
+    cast_refs: list[dict[str, Any]] = []
     stills = None
     if engine == "sdxl_stills":
-        from .sdxl_stills import StillsRenderer, paint_scenes, reports
+        from .sdxl_stills import StillsRenderer, cast_references, paint_scenes, reports
 
         painted = paint_scenes(project, steps=sdxl_steps, base_seed=sdxl_seed)
         stills = StillsRenderer(painted, width, height)
@@ -102,6 +104,10 @@ def render_project_mp4(
             still_name = f"{out_path.stem}_{ps.scene_id}.png"
             ps.image.save(exports_dir / still_name)
             rep["still_url"] = f"/exports/{still_name}"
+        for ref in cast_references(painted):  # the portraits that kept the cast consistent
+            ref_name = f"{out_path.stem}_cast_{re.sub(r'[^A-Za-z0-9_-]', '_', ref['id'])}.png"
+            ref["image"].save(exports_dir / ref_name)
+            cast_refs.append({"id": ref["id"], "name": ref["name"], "seed": ref["seed"], "portrait_url": f"/exports/{ref_name}"})
 
     if engine == "blender" and blender_exe:
         script_path = work_dir / "scene_blender.py"
@@ -203,6 +209,7 @@ def render_project_mp4(
         "tts_lines": audio_info["tts_lines_synthesized"],
         "subtitle_count": srt_count,
         "paintings": paintings,
+        "cast_references": cast_refs,
     }
 
 

@@ -11,7 +11,10 @@ Autonomous 6-Agent AI Production Crew for OpenCinema v0.1:
 from __future__ import annotations
 
 import math
+import re
 from typing import Any, Callable
+
+import httpx
 
 import numpy as np
 from PIL import Image
@@ -278,6 +281,30 @@ def apply_critic_corrections(project: MovieProject, scene_id: str, corrections: 
     return recompute_project(project)
 
 
+def _normalize_story(data: Any) -> dict | None:
+    """Small writers sometimes return scenes or characters as bare strings; make them the dicts the crew reads.
+
+    Returns None when no usable scene is left, so the deterministic plan takes over.
+    """
+    if not isinstance(data, dict):
+        return None
+    scenes = []
+    for s in data.get("scenes") or []:
+        if isinstance(s, dict):
+            scenes.append(s)
+        elif isinstance(s, str) and s.strip():
+            scenes.append({"description": s.strip()})
+    if not scenes:
+        return None
+    chars = []
+    for i, c in enumerate(data.get("characters") or []):
+        if isinstance(c, dict):
+            chars.append(c)
+        elif isinstance(c, str) and c.strip():
+            chars.append({"id": re.sub(r"[^a-z0-9]+", "_", c.strip().lower()).strip("_") or f"cast_{i + 1:02d}", "name": c.strip()})
+    return {**data, "scenes": scenes, "characters": chars or None}
+
+
 class ProductionCrew:
     def __init__(self, db=None, ollama: OllamaClient | None = None, emit: EventCallback | None = None):
         self.db = db
@@ -318,14 +345,16 @@ class ProductionCrew:
                         '{"title": str, "logline": str, "characters": [{"id": str, "name": str, "role": str}], '
                         '"scenes": [{"scene": str, "duration": number, "description": str, "dialogue": str, "action": str, "emotion": str, "target": "ancient_structure"}]}'
                     )
-                    res = self.ollama.generate_json(
-                        prompt=f"Create a {int(duration_s)}-second movie screenplay ({max(2, int(duration_s // 6))} scenes) in '{env}' for: {prompt}",
-                        system=sys_msg,
-                        model=chosen,
-                        timeout=90.0,
-                    )
-                    data = res["data"]
-                    if isinstance(data.get("scenes"), list) and len(data["scenes"]) > 0:
+                    ask = dict(prompt=f"Create a {int(duration_s)}-second movie screenplay ({max(2, int(duration_s // 6))} scenes) in '{env}' for: {prompt}",
+                               system=sys_msg, model=chosen, timeout=90.0)
+                    try:
+                        res = self.ollama.generate_json(**ask)
+                    except httpx.TimeoutException:
+                        # a cold first load of the model ate the time (65 s of 90 seen); the retry finds it loaded
+                        self._log(pid, "Writer", "running", f"{chosen} was still loading; asking again.")
+                        res = self.ollama.generate_json(**ask)
+                    data = _normalize_story(res["data"])
+                    if data is not None:
                         story = data
                         model_used = res["model"]
                 except Exception:
@@ -334,6 +363,7 @@ class ProductionCrew:
         if story is None:
             story = _deterministic_scenes_plan(prompt, env, duration_s)
 
+        self.last_writer = model_used  # make_short reports it, so the canned story is never passed off as the model's
         self._log(pid, "Writer", "done", f"Created '{story.get('title', 'Movie')}' with {len(story['scenes'])} scenes.", model=model_used)
 
         # 2. ArchitectAgent

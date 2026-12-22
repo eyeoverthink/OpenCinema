@@ -195,6 +195,7 @@ def make_short(ctx: McpContext, args: dict[str, Any]) -> dict[str, Any]:
         "logline": proj.logline,
         "scenes": len(proj.scenes),
         "validation": proj.validation,
+        "writer": getattr(ctx.crew, "last_writer", None),  # "deterministic" = the canned story, not the model
         "critic": critic,
     }
     if args.get("render", True):
@@ -222,6 +223,8 @@ def make_short(ctx: McpContext, args: dict[str, Any]) -> dict[str, Any]:
             from .render.sdxl_stills import vision_summary
 
             out["vision"] = vision_summary(render["paintings"])  # checked vs couldn't check, never blurred
+            if render.get("cast_references"):
+                out["cast_references"] = render["cast_references"]  # one portrait per character, used in every scene
         out["mp4"] = {k: render[k] for k in ("output_path", "download_url", "srt_url", "duration_s", "width", "height", "fps", "size_bytes", "tts_lines")}
         out["open_in_studio"] = f"http://127.0.0.1:8000{render['download_url']}"
     return out

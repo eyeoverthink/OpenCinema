@@ -491,6 +491,7 @@ def test_paint_scenes_repaints_until_the_picture_matches(monkeypatch):
 
     verdicts = iter([["not underwater"], []])
     monkeypatch.setattr(s, "sdxl_available", lambda: {"available": True})
+    monkeypatch.setattr(s, "ipadapter_available", lambda: False)
     monkeypatch.setattr(s, "free_ollama_vram", lambda: [])
     monkeypatch.setattr(s, "free_comfy_vram", lambda: True)
     monkeypatch.setattr(s, "paint", fake_paint)
@@ -511,6 +512,7 @@ def test_report_says_which_scenes_the_vision_model_never_checked(monkeypatch):
     from opencinema.render import sdxl_stills as s
 
     monkeypatch.setattr(s, "sdxl_available", lambda: {"available": True})
+    monkeypatch.setattr(s, "ipadapter_available", lambda: False)
     monkeypatch.setattr(s, "free_ollama_vram", lambda: [])
     monkeypatch.setattr(s, "free_comfy_vram", lambda: True)
     monkeypatch.setattr(s, "paint", lambda *a, **k: Image.effect_noise((64, 64), 80).convert("RGB"))
@@ -524,9 +526,273 @@ def test_report_says_which_scenes_the_vision_model_never_checked(monkeypatch):
     assert summary == {"verified": [], "unverified": ["S01"], "not_checkable": ["S02"]}
 
 
+# ── the same characters in every scene (IP-Adapter, 2026-12-21) ───────────────
+# The rerun painted the divers in yellow suits in scene 1 and a white suit in scene 2.
+
+def test_reference_portrait_prompt_is_the_character_alone_on_gray():
+    from opencinema.render.sdxl_stills import reference_prompt
+
+    p = reference_prompt(DIVERS[0]).lower()
+    assert "full body" in p and "gray" in p and "one person" in p
+    assert "exosuit" in p or "pressure suit" in p
+    assert "underwater" not in p  # the portrait is the person, not the place
+
+
+def test_graph_steers_the_painting_with_the_cast_portraits():
+    from opencinema.render.sdxl_stills import _graph
+
+    plain = _graph("p", "n", 1, 8, 64, 64, "x")
+    assert not any(n["class_type"].startswith("IPAdapter") for n in plain.values())
+    one = _graph("p", "n", 1, 8, 64, 64, "x", refs=["cast_a.png"])
+    types = [n["class_type"] for n in one.values()]
+    assert types.count("LoadImage") == 1 and "IPAdapterAdvanced" in types and "CLIPVisionLoader" in types
+    ks = next(n for n in one.values() if n["class_type"] == "KSampler")
+    ipa_id = next(k for k, n in one.items() if n["class_type"] == "IPAdapterAdvanced")
+    assert ks["inputs"]["model"] == [ipa_id, 0]  # the sampler uses the steered model
+    two = _graph("p", "n", 1, 8, 64, 64, "x", refs=["cast_a.png", "cast_b.png"])
+    types = [n["class_type"] for n in two.values()]
+    assert types.count("LoadImage") == 2 and "ImageBatch" in types
+    # SDXL + CLIP-ViT-H leave ~500 MB for the decode on an 8 GB card: a full decode aborted ComfyUI, tiles fit
+    assert plain["6"]["class_type"] == "VAEDecode"
+    assert one["6"]["class_type"] == "VAEDecodeTiled" and one["6"]["inputs"]["tile_size"] <= 512
+
+
+def test_vision_critic_notices_a_different_outfit():
+    """Real local vision model: the yellow-suited divers are the reference; a white suit is not them."""
+    from PIL import Image
+    from opencinema.render.sdxl_stills import free_comfy_vram, free_ollama_vram, vision_available, vision_check
+
+    if not vision_available():
+        pytest.skip("No local vision model in Ollama")
+    fx = ROOT / "tests" / "fixtures"
+    ref = Image.open(fx / "divers_yellow_suits.jpg")
+    scene = ocean_scene("Alex and Morgan swim toward the wreck.")
+    free_comfy_vram()
+    try:
+        same = vision_check(Image.open(fx / "divers_yellow_suits.jpg"), scene, {"characters": DIVERS}, reference=ref)
+        other = vision_check(Image.open(fx / "diver_white_suit.jpg"), scene, {"characters": DIVERS}, reference=ref)
+    finally:
+        free_ollama_vram()
+    assert "cast looks different" not in same["issues"], same
+    assert "cast looks different" in other["issues"], other
+
+
+def test_paint_scenes_paints_each_portrait_once_and_steers_only_cast_scenes(monkeypatch):
+    from PIL import Image
+    from opencinema.render import sdxl_stills as s
+
+    calls = []
+
+    def fake_paint(prompt, negative=s.NEGATIVE, seed=0, steps=28, refs=None, **_):
+        calls.append({"prompt": prompt, "refs": list(refs or [])})
+        return Image.effect_noise((64, 64), 80).convert("RGB")
+
+    monkeypatch.setattr(s, "sdxl_available", lambda: {"available": True})
+    monkeypatch.setattr(s, "ipadapter_available", lambda: False)
+    monkeypatch.setattr(s, "ipadapter_available", lambda: True)
+    monkeypatch.setattr(s, "upload_reference", lambda img, name: f"{name}.png")
+    monkeypatch.setattr(s, "free_ollama_vram", lambda: [])
+    monkeypatch.setattr(s, "free_comfy_vram", lambda: True)
+    monkeypatch.setattr(s, "paint", fake_paint)
+    monkeypatch.setattr(s, "vision_check", lambda img, sc, pr, reference=None: {"available": True, "issues": [], "answers": {}})
+    proj = {"project_id": "p", "characters": DIVERS, "scenes": [
+        ocean_scene("Alex and Morgan descend."), ocean_scene("A small submarine arrives."), ocean_scene("Alex finds the disc.")]}
+    out = s.paint_scenes(proj, max_tries=1)
+    portraits = [c for c in calls if "gray" in c["prompt"].lower() and not c["refs"]]
+    scenes = [c for c in calls if c not in portraits]
+    assert len(portraits) == 2  # Alex and Morgan, once each
+    assert len(scenes[0]["refs"]) == 2 and scenes[1]["refs"] == [] and len(scenes[2]["refs"]) == 1
+    assert [r["id"] for r in s.cast_references(out)] == ["1", "2"]
+
+
+def test_sdxl_with_ipadapter_paints_end_to_end():
+    """Real ComfyUI + SDXL + IP-Adapter: a reference steers a painting without errors."""
+    from PIL import Image
+    from opencinema.render import sdxl_stills as s
+
+    if not (s.sdxl_available()["available"] and s.ipadapter_available()):
+        pytest.skip("SDXL with IP-Adapter isn't available here")
+    s.free_ollama_vram()
+    ref = Image.open(ROOT / "tests" / "fixtures" / "divers_yellow_suits.jpg")
+    name = s.upload_reference(ref, "test_cast_ref")
+    try:
+        img = s.paint("underwater photograph, a deep-sea diver swimming", seed=7, steps=8, width=512, height=512, refs=[name])
+    finally:
+        s.free_comfy_vram()  # SDXL + CLIP-ViT-H hold ~6 GB; the Ollama tests after this need the card
+    assert img.size == (512, 512)
+    assert s.critique(img)["ok"]
+
+
 def test_duration_minimum_is_kept_or_the_shortfall_is_reported():
     from opencinema.crew import fit_durations
 
     with pytest.raises(ValueError):
         fit_durations([5, 5, 5, 5, 5], 6.0)  # 5 scenes can't each last 2 s in 6 s
     assert fit_durations([5, 5, 5, 5, 5], 6.0, minimum=1.0) == pytest.approx([1.2] * 5)
+
+
+def test_free_comfy_vram_waits_until_the_card_is_actually_free(monkeypatch):
+    """ComfyUI's /free only queues the unload; the next model must not load until the memory is back."""
+    from opencinema.render import sdxl_stills as s
+
+    readings = iter([900, 1200, 6100])  # MB free on the card, as ComfyUI reports it after each poll
+    seen = []
+    monkeypatch.setattr(s, "_post_comfy_free", lambda base_url: True)
+    monkeypatch.setattr(s, "comfy_vram_free_mb", lambda base_url=s.COMFYUI_BASE_URL: seen.append(1) or next(readings))
+    monkeypatch.setattr(s.time, "sleep", lambda _s: None)
+    assert s.free_comfy_vram(min_free_mb=5000, wait_s=30) is True
+    assert len(seen) == 3  # it kept checking until 6100 MB were free
+
+    monkeypatch.setattr(s, "comfy_vram_free_mb", lambda base_url=s.COMFYUI_BASE_URL: 900)
+    clock = iter(range(0, 1000, 5))
+    monkeypatch.setattr(s.time, "monotonic", lambda: next(clock))
+    assert s.free_comfy_vram(min_free_mb=5000, wait_s=30) is False  # gives up and says so, never hangs
+
+
+def test_writer_scenes_as_plain_strings_still_make_a_film(tmp_path: Path):
+    """A small model sometimes returns scenes (or characters) as bare strings; the crew must not crash on .get()."""
+    from opencinema.crew import ProductionCrew
+    from opencinema.db import Database
+
+    class StringyOllama:
+        def pick_model(self, *a, **k):
+            return "fake"
+
+        def generate_json(self, **k):
+            return {"model": "fake", "data": {"title": "Deep", "characters": ["Alex", {"id": "m", "name": "Morgan"}],
+                                              "scenes": ["Alex dives toward the glowing disc.", {"description": "They reach the monolith.", "duration": 4}]}}
+
+    proj = ProductionCrew(db=Database(tmp_path / "s.db"), ollama=StringyOllama()).run_pipeline(
+        prompt="two divers find a disc", duration_s=12.0, environment="deep_ocean", use_ollama=True)
+    assert len(proj.scenes) == 2
+    assert "glowing disc" in proj.scenes[0].scene_description
+    assert abs(sum(s.duration for s in proj.scenes) - 12.0) < 0.01
+    assert [c.name for c in proj.characters] == ["Alex", "Morgan"]
+
+
+def test_cast_portrait_is_padded_square_so_ipadapter_keeps_head_and_feet():
+    """IP-Adapter's CLIP processor centre-crops to a square: a tall portrait would lose its head and feet."""
+    from PIL import Image
+    from opencinema.render.sdxl_stills import square_reference
+
+    tall = Image.new("RGB", (832, 1216), (200, 30, 30))
+    sq = square_reference(tall)
+    assert sq.size == (1216, 1216)
+    assert sq.getpixel((608, 0)) == (200, 30, 30) and sq.getpixel((608, 1215)) == (200, 30, 30)  # head row and feet row kept
+    assert sq.getpixel((10, 600)) == (118, 118, 118)  # the sides are 18% gray, like the portrait backdrop
+    already = Image.new("RGB", (512, 512))
+    assert square_reference(already).size == (512, 512)
+
+
+def test_vision_check_retries_once_when_the_model_was_still_loading(monkeypatch):
+    """A cold first load of the vision model can outlast one request; the second try finds it loaded."""
+    import httpx
+    from PIL import Image
+    from opencinema.render import sdxl_stills as s
+
+    calls = []
+
+    class FakeResp:
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            return {"message": {"content": '{"underwater": true, "people": true}'}}
+
+    class FakeClient:
+        def __init__(self, *a, **k):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def post(self, *a, **k):
+            calls.append(1)
+            if len(calls) == 1:
+                raise httpx.ReadTimeout("timed out")
+            return FakeResp()
+
+    monkeypatch.setattr(s.httpx, "Client", FakeClient)
+    res = s.vision_check(Image.new("RGB", (64, 64)), ocean_scene("Alex swims down."), {"characters": DIVERS})
+    assert res["available"] is True and len(calls) == 2
+
+
+def test_cast_is_found_by_role_words_like_the_explorer():
+    """Scenes often say "the explorer" or "the divers" instead of a name; those people are in the shot too."""
+    from opencinema.render.sdxl_stills import cast_in_scene
+
+    lead = {"id": "a", "name": "Dr. Mara Vance", "role": "Lead Explorer", "appearance": "explorer in pressure suit"}
+    comms = {"id": "b", "name": "Cmdr. David Cole", "role": "Mission Comms", "appearance": "explorer in pressure suit"}
+    proj = {"characters": [lead, comms]}
+    assert [c["id"] for c in cast_in_scene(ocean_scene("The explorer leans closer, visor reflecting cyan."), proj)] == ["a"]
+    assert [c["id"] for c in cast_in_scene(ocean_scene("Both explorers kick down toward the disc."), proj)] == ["a", "b"]
+    assert [c["id"] for c in cast_in_scene(ocean_scene("The divers reach the wreck."), {"characters": DIVERS})] == ["1", "2"]
+    assert cast_in_scene(ocean_scene("The ancient monolith shifts upward through the current."), proj) == []
+
+
+def test_writer_retries_once_after_a_cold_load_timeout_and_says_who_wrote(tmp_path: Path):
+    """A cold first load can outlast the writer's timeout; it must retry, not silently use the canned story."""
+    import httpx
+    from opencinema.crew import ProductionCrew
+    from opencinema.db import Database
+
+    class SlowThenFine:
+        calls = 0
+
+        def pick_model(self, *a, **k):
+            return "qwen-test"
+
+        def generate_json(self, **k):
+            SlowThenFine.calls += 1
+            if SlowThenFine.calls == 1:
+                raise httpx.ReadTimeout("timed out")
+            return {"model": "qwen-test", "data": {"title": "Deep", "characters": [{"id": "a", "name": "Alex"}],
+                                                   "scenes": [{"description": "Alex finds the disc.", "duration": 6}]}}
+
+    crew = ProductionCrew(db=Database(tmp_path / "w.db"), ollama=SlowThenFine())
+    proj = crew.run_pipeline(prompt="a diver finds a disc", duration_s=6.0, environment="deep_ocean", use_ollama=True)
+    assert SlowThenFine.calls == 2
+    assert proj.title == "Deep" and crew.last_writer == "qwen-test"
+
+
+def test_make_short_reports_which_writer_wrote_the_film(client: TestClient):
+    from main import mcp_token
+
+    r = client.post("/mcp", headers={"Authorization": f"Bearer {mcp_token()}"},
+                    json=_rpc(1, "tools/call", {"name": "opencinema_make_short", "arguments": {
+                        "prompt": "a lighthouse at dusk", "duration_s": 4, "use_ollama": False, "render": False}}))
+    assert r.status_code == 200, r.text
+    out = json.loads(r.json()["result"]["content"][0]["text"])
+    assert out["writer"] == "deterministic"  # the canned story is named as such, never passed off as the model's
+
+
+def test_cast_reference_joins_late_and_backs_off_when_the_world_is_wrong(monkeypatch):
+    """Measured on S01: IP-Adapter from step 0 pasted the portrait's gray studio; from 30% the scene stays
+    underwater. A "not underwater" verdict moves the reference later, never stronger. The 4B model's
+    "same outfit" answer rejected even a near-copy of the portraits, so it is reported, not repainted for."""
+    from PIL import Image
+    from opencinema.render import sdxl_stills as s
+
+    calls = []
+
+    def fake_paint(prompt, negative=s.NEGATIVE, seed=0, steps=28, refs=None, ref_weight=s.REF_WEIGHT, ref_start=0.0, **_):
+        calls.append({"prompt": prompt, "refs": list(refs or []), "weight": ref_weight, "start": ref_start})
+        return Image.effect_noise((64, 64), 80).convert("RGB")
+
+    verdicts = iter([["not underwater", "cast looks different"], ["cast looks different"]])
+    monkeypatch.setattr(s, "sdxl_available", lambda: {"available": True})
+    monkeypatch.setattr(s, "ipadapter_available", lambda: True)
+    monkeypatch.setattr(s, "upload_reference", lambda img, name: f"{name}.png")
+    monkeypatch.setattr(s, "free_ollama_vram", lambda: [])
+    monkeypatch.setattr(s, "free_comfy_vram", lambda: True)
+    monkeypatch.setattr(s, "paint", fake_paint)
+    monkeypatch.setattr(s, "vision_check", lambda img, sc, pr, reference=None: {"available": True, "issues": next(verdicts), "answers": {}})
+    out = s.paint_scenes({"project_id": "p", "characters": DIVERS, "scenes": [ocean_scene("Alex and Morgan descend.")]}, max_tries=3)
+    scene_paints = [c for c in calls if c["refs"]]
+    assert [(c["start"], c["weight"]) for c in scene_paints] == [(s.REF_START, s.REF_WEIGHT), (s.REF_START_LATE, s.REF_WEIGHT)]
+    chosen = next(t for t in out[0].critic if t.get("chosen"))
+    assert chosen["ok"] is True and chosen["issues"] == [] and chosen["advisories"] == ["cast looks different"]
+    assert s.REF_START >= 0.3
