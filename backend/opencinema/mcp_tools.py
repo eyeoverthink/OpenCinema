@@ -15,6 +15,7 @@ from opencinema.adapters.blender_adapter import generate_blender_script
 from opencinema.adapters.comfyui_adapter import generate_flux_asset_sheet_workflow, generate_wan_video_workflow
 from opencinema.camera_vault import query_camera_vault
 from opencinema.crew import ProductionCrew
+from opencinema.cypher_import import append_cypher_scene
 from opencinema.db import Database
 from opencinema.limits import MAX_DURATION_S, check_render
 from opencinema.physics import simulate_world_at_time
@@ -56,6 +57,14 @@ TOOLS: list[dict[str, Any]] = [
         "name": "opencinema_parse_scene",
         "description": "Parse single-scene shorthand or full opencinema/v1 JSON into a persisted MovieProject.",
         "inputSchema": {"type": "object", "properties": {"scene_json": {"type": "object"}}, "required": ["scene_json"]},
+    },
+    {
+        "name": "opencinema_import_cypher",
+        "description": "Append a reference-only Cypher rehearsal to a COPY of a saved native movie. Requires the pinned Pi atlas. Preserves instructions; reports off-grid timing; not source voice or identity proof.",
+        "inputSchema": {"type": "object", "properties": {
+            "project_id": {"type": "string"}, "actor_id": {"type": "string", "enum": ["pi"]},
+            "source_json": {"type": "string", "maxLength": 250000}},
+            "required": ["project_id", "actor_id", "source_json"], "additionalProperties": False},
     },
     {
         "name": "opencinema_list_projects",
@@ -221,6 +230,14 @@ def handle_tool_call(ctx: McpContext, name: str, args: dict[str, Any]) -> Any:
         p = normalize_scene_language(args["scene_json"])
         ctx.db.save_project(p.model_dump())
         return {"project_id": p.project_id, "title": p.title, "validation": p.validation}
+    if name == "opencinema_import_cypher":
+        original = ctx.db.get_project(args["project_id"])
+        if original is None:
+            raise ValueError("Source movie project not found.")
+        project, timing = append_cypher_scene(original, args.get("source_json"), args.get("actor_id"))
+        ctx.db.save_project(project.model_dump())
+        return {"project_id": project.project_id, "scene_id": project.scenes[-1].id,
+                "title": project.title, "timing": timing}
     if name == "opencinema_list_projects":
         return {"projects": ctx.db.list_projects()}
     if name == "opencinema_get_project":

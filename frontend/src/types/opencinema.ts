@@ -54,6 +54,7 @@ export interface CharacterSpec {
   avatar_asset_id?: string | null;
   avatar_url?: string | null;
   sheet_spec: Record<string, unknown>;
+  expression_atlas?: { png: string; height_m: number; center_y_m: number } | null;
   base_position: number[];
   scale: number;
 }
@@ -107,6 +108,18 @@ export interface SceneSpec {
   ambience: string;
   scene_description: string;
   combined_prompt: string;
+  expressions?: Record<string, { cypher: string; reference_binding?: {
+      schema_version: 'opencinema/cypher-reference/1';
+      source_sha256: string;
+      trusted_reference?: 'fraymus-pi-cypher12-reference/1' | null;
+      source_atlas: 'not-carried';
+      source_audio: 'not-carried';
+      speech_alignment: 'unverified';
+      scope: 'local-reference-only';
+    } | null }> ;
+  movements?: Record<string, { payload: string; reference_binding?: { reference_id: string; scope: string } | null }>;
+  voice_wav?: string | null;
+  screen_title?: { brand: string; headline: string; detail: string; action: string } | null;
 }
 
 export interface MulticamMarker {

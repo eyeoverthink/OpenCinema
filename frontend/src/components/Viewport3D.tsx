@@ -2,6 +2,7 @@ import React, { useEffect, useImperativeHandle, useRef } from 'react';
 import * as THREE from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
+import { expressionCell, loadExpressionSprite } from '../engine/expression';
 import type { MovieProject, SceneSpec } from '../types/opencinema';
 import { evalObjectPhysics, interpolateKeyframes } from '../engine/physicsAndCamera';
 
@@ -17,6 +18,7 @@ interface Props {
   isPlaying: boolean;
   viewMode: ViewMode;
   showGizmos: boolean;
+  voiceClock: () => number | undefined;
   onTimeTick: (nextTimeS: number, scene: SceneSpec | null, lensMm: number) => void;
 }
 
@@ -30,7 +32,7 @@ const ENV_PALETTES: Record<string, { bg: string; fog: string; floor: string; acc
 };
 
 export const Viewport3D = React.forwardRef<Viewport3DHandle, Props>(function Viewport3D(
-  { project, currentTimeS, isPlaying, viewMode, showGizmos, onTimeTick },
+  { project, currentTimeS, isPlaying, viewMode, showGizmos, onTimeTick, voiceClock },
   ref
 ) {
   const wrapRef = useRef<HTMLDivElement>(null);
@@ -41,6 +43,9 @@ export const Viewport3D = React.forwardRef<Viewport3DHandle, Props>(function Vie
   const gizmoRef = useRef(showGizmos);
   const projectRef = useRef(project);
   const onTickRef = useRef(onTimeTick);
+  const voiceClockRef = useRef(voiceClock);
+  voiceClockRef.current = voiceClock;
+  const expressionSprites = useRef(new Map<string, ReturnType<typeof loadExpressionSprite>>());
 
   const rendererRef = useRef<THREE.WebGLRenderer | null>(null);
   const sceneRef = useRef<THREE.Scene | null>(null);
@@ -85,8 +90,13 @@ export const Viewport3D = React.forwardRef<Viewport3DHandle, Props>(function Vie
     proj.characters.forEach((ch, idx) => {
       const cm = charMeshesRef.current.get(ch.id);
       if (!cm) return;
-      const bob = Math.sin(gt * (env === 'deep_ocean' ? 1.15 : 1.8) + idx) * (env === 'deep_ocean' ? 0.06 : 0.02);
+      const bob = Math.sin(gt * (env === 'deep_ocean' ? 1.15 : 1.8) + idx) * (env === 'deep_ocean' ? 0.06 : 0.025);
       cm.position.set(ch.base_position[0], ch.base_position[1] + bob, ch.base_position[2]);
+      if (ch.expression_atlas) {
+        const take = sc?.expressions?.[ch.id];
+        cm.visible = !!take || !!sc?.characters.some(beat => beat.id === ch.id);
+        expressionSprites.current.get(ch.id)?.sample(expressionCell(take?.cypher, gt - (sc?.start_s ?? 0)));
+      }
     });
 
     if (particlesRef.current) {
@@ -131,6 +141,9 @@ export const Viewport3D = React.forwardRef<Viewport3DHandle, Props>(function Vie
       const proj = projectRef.current;
       if (!renderer || !scene || !dirCam || !canvas || !proj) return '';
 
+      if ([...expressionSprites.current.values()].some(sprite => !sprite.ready())) {
+        throw new Error('The expression atlas is still loading or failed to decode.');
+      }
       const prevMode = modeRef.current;
       const prevVis = gizmoGroupRef.current.visible;
       modeRef.current = 'director';
@@ -204,7 +217,7 @@ export const Viewport3D = React.forwardRef<Viewport3DHandle, Props>(function Vie
       const proj = projectRef.current;
       let t = timeRef.current;
       if (playingRef.current && proj) {
-        t += dt;
+        t = voiceClockRef.current() ?? t + dt;
         if (t >= proj.total_duration_s) t = 0;
         timeRef.current = t;
       }
@@ -241,6 +254,7 @@ export const Viewport3D = React.forwardRef<Viewport3DHandle, Props>(function Vie
     wGroup.clear();
     objMeshesRef.current.clear();
     charMeshesRef.current.clear();
+    expressionSprites.current.clear();
 
     // Floor / Seabed
     const floor = new THREE.Mesh(
@@ -322,7 +336,11 @@ export const Viewport3D = React.forwardRef<Viewport3DHandle, Props>(function Vie
         head.position.y = 1.7;
         grp.add(legs, torso, head);
       };
-      if (ch.avatar_url && /\.(glb|gltf)$/i.test(ch.avatar_url)) {
+      if (ch.expression_atlas) {
+        const record = loadExpressionSprite(ch.expression_atlas);
+        expressionSprites.current.set(ch.id, record);
+        grp.add(record.sprite);
+      } else if (ch.avatar_url && /\.(glb|gltf)$/i.test(ch.avatar_url)) {
         gltfLoader.load(
           ch.avatar_url,
           (g) => {
@@ -384,6 +402,8 @@ export const Viewport3D = React.forwardRef<Viewport3DHandle, Props>(function Vie
     gGroup.visible = showGizmos && viewMode === 'orbit';
 
     applyPoseAndPhysics(project, timeRef.current);
+    const sprites = [...expressionSprites.current.values()];
+    return () => { for (const sprite of sprites) sprite.dispose(); };
   }, [project, viewMode]);
 
   return (

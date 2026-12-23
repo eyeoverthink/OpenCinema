@@ -25,8 +25,12 @@ export const api = {
     use_ollama: boolean;
     ollama_model?: string;
   }) => jsonFetch<{ project: MovieProject }>('/api/generate', { method: 'POST', body: JSON.stringify(payload) }),
+  getProject: (id: string) => jsonFetch<{ project: MovieProject; project_sha256: string }>(`/api/projects/${encodeURIComponent(id)}`),
   parseScene: (raw: Record<string, unknown>) =>
     jsonFetch<{ project: MovieProject }>('/api/parse-scene', { method: 'POST', body: JSON.stringify(raw) }),
+  importCypher: (project: MovieProject, actorId: string, sourceJson: string) =>
+    jsonFetch<{ project: MovieProject; timing: { fps: number; cue_count: number; duration_ms: number; off_grid_boundaries_ms: number[]; unsampled_cue_indices: number[]; trusted_reference?: string | null; recipe_provenance?: string } }>(
+      '/api/import/cypher', { method: 'POST', body: JSON.stringify({ project, actor_id: actorId, source_json: sourceJson }) }),
   updateProject: (project: MovieProject) =>
     jsonFetch<{ project: MovieProject }>(`/api/projects/${project.project_id}`, {
       method: 'PUT',
@@ -37,13 +41,13 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ scene_id: sceneId, auto_correct: autoCorrect }),
     }),
-  renderBackendMp4: (projectId: string, width: number, height: number, maxDurationS: number, enableTts: boolean) =>
-    jsonFetch<{ render: { filename: string; download_url: string; srt_url?: string; size_bytes: number; duration_s: number; tts_lines: number } }>(
+  renderBackendMp4: (projectId: string, width: number, height: number, maxDurationS: number, enableTts: boolean, groundTruth = false, expectedProjectSha256?: string) =>
+    jsonFetch<{ render: { filename: string; download_url: string; srt_url?: string; ground_truth_url?: string; project_sha256?: string; project_sha256_scope?: string; size_bytes: number; duration_s: number; tts_lines: number; reference_evidence?: {status: string; reason?: string; timing?: {trusted_reference?: string | null; recipe_provenance?: string}}; movement_evidence?: {status: string; scene_clearance?: 'unverified' | Record<string, unknown>} } }>(
       `/api/projects/${projectId}/render/mp4`,
-      { method: 'POST', body: JSON.stringify({ width, height, max_duration_s: maxDurationS, enable_tts: enableTts }) }
+      { method: 'POST', body: JSON.stringify({ width, height, max_duration_s: maxDurationS, enable_tts: enableTts, ground_truth: groundTruth, expected_project_sha256: expectedProjectSha256 }) }
     ),
   startFrameSession: (project: MovieProject, width: number, height: number, fps: number) =>
-    jsonFetch<{ session_id: string }>('/api/render/session/start', {
+    jsonFetch<{ session_id: string; project_sha256?: string }>('/api/render/session/start', {
       method: 'POST',
       body: JSON.stringify({ project, width, height, fps }),
     }),
@@ -53,7 +57,7 @@ export const api = {
       body: JSON.stringify({ frame_index: frameIndex, image_base64: imageBase64 }),
     }),
   finishFrameSession: (sessionId: string) =>
-    jsonFetch<{ render: { filename: string; download_url: string; size_bytes: number; duration_s: number } }>(
+    jsonFetch<{ render: { filename: string; download_url: string; project_sha256?: string; project_sha256_scope?: string; size_bytes: number; duration_s: number } }>(
       `/api/render/session/${sessionId}/finish`,
       { method: 'POST' }
     ),

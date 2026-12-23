@@ -34,6 +34,9 @@ def find_blender(custom_path: str = "") -> str | None:
 
 def generate_blender_script(project: Any, resolution: str = "8k", engine: str = "CYCLES", samples: int = 128) -> str:
     data = project.model_dump() if hasattr(project, "model_dump") else dict(project)
+    from ..gait import has_movement_tracks
+    if has_movement_tracks(data):
+        raise ValueError("Root-motion track playback is supported only by the native software renderer; skeletal Blender export is unsupported.")
     res_key = resolution if resolution in RES_MAP else "1080p"
     w, h = RES_MAP[res_key]
     data["_blender_cfg"] = {"res": res_key, "width": w, "height": h, "engine": engine, "samples": int(samples)}

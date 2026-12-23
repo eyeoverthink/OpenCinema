@@ -55,6 +55,7 @@ from opencinema.limits import MAX_BLENDER_SAMPLES, MAX_DURATION_S, MAX_FPS, MAX_
 from opencinema.mcp_tools import McpContext, handle_rpc
 from opencinema.ollama_client import OllamaClient
 from opencinema.physics import simulate_world_at_time
+from opencinema.project_revision import project_sha256
 from opencinema.render.audio_engine import list_sapi_voices
 from opencinema.render.compositor import (
     find_ffmpeg,
@@ -65,6 +66,8 @@ from opencinema.render.compositor import (
     start_frame_session,
 )
 from opencinema.render.software_3d import render_frame_pil
+from opencinema.cypher_import import append_cypher_scene
+from opencinema.cypher_contract import has_reference_binding
 from opencinema.sandbox import CodeSandbox, PathSandbox, SandboxViolationError
 from opencinema.schema import (
     ENVIRONMENT_DEFAULTS,
@@ -205,6 +208,8 @@ class RenderRequest(BaseModel):
     max_duration_s: float | None = Field(default=None, gt=0, le=MAX_DURATION_S)
     engine: str = "software_3d"
     enable_tts: bool = True
+    ground_truth: bool = False
+    expected_project_sha256: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
 
 
 class SandboxEvalRequest(BaseModel):
@@ -280,7 +285,9 @@ def api_get_project(project_id: str) -> dict[str, Any]:
     data = db.get_project(project_id)
     if not data:
         raise HTTPException(status_code=404, detail=f"Project not found: {project_id}")
-    return {"ok": True, "project": data}
+    if has_reference_binding(data):
+        MovieProject.model_validate(data)
+    return {"ok": True, "project": data, "project_sha256": project_sha256(data)}
 
 
 @app.put("/api/projects/{project_id}")
@@ -321,6 +328,15 @@ def api_parse_scene(payload: dict[str, Any]) -> dict[str, Any]:
     proj = normalize_scene_language(payload)
     saved = db.save_project(proj.model_dump())
     return {"ok": True, "project": saved}
+
+
+@app.post("/api/import/cypher")
+def api_import_cypher(payload: dict[str, Any]) -> dict[str, Any]:
+    if not isinstance(payload.get("project"), dict) or not isinstance(payload.get("actor_id"), str):
+        raise ValueError("A native movie project and actor ID are required.")
+    project, report = append_cypher_scene(payload["project"], payload.get("source_json"), payload["actor_id"])
+    saved = db.save_project(project.model_dump())
+    return {"ok": True, "project": saved, "timing": report}
 
 
 @app.post("/api/projects/{project_id}/crew")
@@ -464,6 +480,8 @@ def api_render_mp4(project_id: str, req: RenderRequest) -> dict[str, Any]:
     data = db.get_project(project_id)
     if not data:
         raise HTTPException(status_code=404, detail="Project not found")
+    if req.expected_project_sha256 is not None and project_sha256(data) != req.expected_project_sha256:
+        raise HTTPException(status_code=409, detail="Project changed before render; refresh before exporting.")
     res = render_project_mp4(
         data,
         width=req.width,
@@ -472,6 +490,7 @@ def api_render_mp4(project_id: str, req: RenderRequest) -> dict[str, Any]:
         max_duration_s=req.max_duration_s or MAX_DURATION_S,
         engine=req.engine,
         enable_tts=req.enable_tts,
+        ground_truth=req.ground_truth,
         exports_dir=EXPORTS_DIR,
         renders_dir=RENDERS_DIR,
     )

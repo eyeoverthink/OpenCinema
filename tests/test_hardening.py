@@ -123,7 +123,7 @@ def test_http_mcp_lists_and_calls_tools(client: TestClient):
     assert init["result"]["protocolVersion"] == "2025-06-18"
     assert client.post("/mcp", json={"jsonrpc": "2.0", "method": "notifications/initialized"}, headers=auth).status_code == 202
     tools = client.post("/mcp", json=_rpc(2, "tools/list"), headers=auth).json()["result"]["tools"]
-    assert len(tools) == 12
+    assert len(tools) == 13
     vault = client.post("/mcp", json=_rpc(3, "tools/call", {"name": "opencinema_camera_vault", "arguments": {"category": "Specials"}}), headers=auth).json()
     assert json.loads(vault["result"]["content"][0]["text"])["count"] == 6
     bad = client.post("/mcp", json=_rpc(4, "tools/call", {"name": "opencinema_sandbox_eval", "arguments": {"expression": "9**9**9"}}), headers=auth).json()
