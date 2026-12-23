@@ -1,0 +1,40 @@
+/** Opt-in browser acceptance against an isolated server and disposable gait project. */
+import assert from 'node:assert/strict';
+import { createRequire } from 'node:module';
+const require = createRequire(import.meta.url);
+const { chromium } = require(process.env.PLAYWRIGHT_MODULE || 'playwright');
+const url = process.env.COMPANION_TEST_URL;
+assert.ok(url, 'Set COMPANION_TEST_URL to a disposable local gait project');
+const target = new URL(url);
+assert.ok(['localhost', '127.0.0.1'].includes(target.hostname), 'Use an isolated loopback server');
+assert.ok(target.searchParams.get('project'), 'Explicit disposable project required');
+const browser = await chromium.launch({headless:true,args:['--enable-unsafe-swiftshader','--use-gl=angle','--use-angle=swiftshader']});
+try {
+  const page = await browser.newPage({viewport:{width:1440,height:1000}});
+  await page.goto(url);
+  await page.getByText('Gait not played here',{exact:true}).waitFor();
+  assert.match(await page.locator('.preview-limit').innerText(), /Scene clearance: Unverified/);
+  assert.equal(await page.getByRole('button',{name:'Scene / Cam'}).getAttribute('class'),'tab active');
+  await page.getByRole('button',{name:'Render',exact:true}).click();
+  await page.getByLabel('Max Seconds').fill('2');
+  await page.getByRole('button',{name:'Render Native MP4'}).click();
+  await page.getByText('Matches open project — checked at export',{exact:true}).waitFor({timeout:90000});
+  const link = page.getByRole('link',{name:'Download MP4'});
+  const href = await link.getAttribute('href');
+  assert.ok(href);
+  await page.getByRole('button',{name:'Scene / Cam'}).click();
+  const lens = page.getByLabel('Lens (mm)');
+  const next = String(Number(await lens.inputValue()) + 10);
+  const saved = page.waitForResponse(r => r.url().includes('/api/projects/') && r.request().method()==='PUT' && r.ok());
+  await lens.fill(next);
+  const changed = await (await saved).json();
+  assert.equal(changed.project.project_id, target.searchParams.get('project'));
+  await page.getByText('Gait not played here',{exact:true}).waitFor();
+  assert.match(await page.locator('.preview-limit').innerText(), /Scene clearance: Unverified/);
+  await page.getByRole('button',{name:'Render',exact:true}).click();
+  await page.getByText(/^Previous render.*project edited since export$/).waitFor();
+  const previousLink = page.getByRole('link',{name:'Download previous MP4',exact:true});
+  assert.equal(await previousLink.getAttribute('href'), href);
+  if (process.env.COMPANION_SCREENSHOT) await page.screenshot({path:process.env.COMPANION_SCREENSHOT});
+  console.log('PASS: live preview warning and unverified clearance; real native receipt; same-ID edit retains previous MP4 link.');
+} finally { await browser.close(); }

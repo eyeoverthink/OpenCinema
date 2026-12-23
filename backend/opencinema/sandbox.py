@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import ast
 import math
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Any, Iterable
 
 
@@ -41,6 +41,14 @@ class PathSandbox:
             raise SandboxViolationError("Invalid empty or null-byte path.")
 
         candidate = Path(raw)
+        windows_path = PureWindowsPath(raw)
+        # Refuse drive-relative / foreign-platform anchored paths rather than
+        # treating e.g. C:/Windows/... as a harmless Linux-relative filename.
+        # Native absolute paths still undergo the same root containment check.
+        if not candidate.is_absolute() and (windows_path.drive or windows_path.root):
+            raise SandboxViolationError("Non-native or drive-relative anchored path blocked.")
+        if "\\" in raw and ".." in windows_path.parts:
+            raise SandboxViolationError("Windows traversal component blocked.")
         if candidate.is_absolute():
             target = candidate.resolve()
         else:

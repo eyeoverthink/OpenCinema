@@ -18,7 +18,9 @@ from typing import Any
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
+from ..expression import CELLS, atlas_cells, cell_at
 from ..camera_vault import interpolate_keyframes
+from ..gait import position_at, validate_payload
 from ..physics import simulate_world_at_time
 from ..schema import ENVIRONMENT_DEFAULTS
 
@@ -142,6 +144,7 @@ def render_frame_pil(
     height: int = 360,
     show_hud: bool = True,
     show_subtitles: bool = True,
+    ground_truth: dict[str, Any] | None = None,
 ) -> Image.Image:
     scenes = project.get("scenes", [])
     if not scenes:
@@ -228,9 +231,20 @@ def render_frame_pil(
         global_t_s,
     )
 
-    polys: list[tuple[float, list[tuple[float, float]], tuple[int, int, int], tuple[int, int, int]]] = []
+    drawables = []
+    rendered = {}
+    labels = Image.new("I", img.size) if ground_truth is not None else None
+    label_draw = ImageDraw.Draw(labels) if labels is not None else None
 
-    def add_box(center, scale, rot, base_rgb, em_rgb=(0, 0, 0), em_str=0.0):
+    def register(entity_id, kind, position, **details):
+        if entity_id not in rendered:
+            rendered[entity_id] = {
+                "id": entity_id, "kind": kind, "position_m": list(position),
+                "label": len(rendered) + 1, **details,
+            }
+        return rendered[entity_id]["label"]
+
+    def add_box(center, scale, rot, base_rgb, em_rgb=(0, 0, 0), em_str=0.0, label=0):
         for face_pts, wn in _box_faces(center, scale, rot):
             proj = [_project(fp, cam_pos, right, up, fwd, width, height, f_px) for fp in face_pts]
             if any(p is None for p in proj):
@@ -246,12 +260,13 @@ def render_frame_pil(
             fog_t = 1.0 - math.exp(-fog_density * max(0.0, avg_z - 1.5))
             col = _lerp_rgb(lit, fog_rgb, fog_t)
             edge = _lerp_rgb(col, (min(255, col[0] + 38), min(255, col[1] + 46), min(255, col[2] + 54)), 0.45)
-            polys.append((avg_z, [(p[0], p[1]) for p in proj], col, edge))
+            drawables.append((avg_z, label, ([(p[0], p[1]) for p in proj], col, edge)))
 
     # Add persistent world objects
     for obj in project.get("objects", []):
         oid = obj.get("id", "")
         st = phys["objects"].get(oid, {"position": obj.get("position", [0, 1, 0]), "rotation": [0, 0, 0], "scale": obj.get("scale", [1, 1, 1])})
+        label = register(oid, "object", st["position"], scale_m=st["scale"], rotation=st["rotation"])
         mat = obj.get("material", {}) or {}
         base_c = _hex_rgb(mat.get("color", "#1f2f40"))
         em_c = _hex_rgb(mat.get("emissive", "#000000"))
@@ -267,32 +282,69 @@ def render_frame_pil(
                 sx = pos[0] + math.cos(a) * rad
                 sy = pos[1] + math.sin(a) * rad * 0.55
                 sz = pos[2] + math.sin(a) * rad * 0.35
-                add_box((sx, sy, sz), (0.34, 0.16, 0.16), (0.0, a, 0.0), base_c, em_c, em_s)
+                add_box((sx, sy, sz), (0.34, 0.16, 0.16), (0.0, a, 0.0), base_c, em_c, em_s, label)
         else:
-            add_box(st["position"], st["scale"], st["rotation"], base_c, em_c, em_s)
+            add_box(st["position"], st["scale"], st["rotation"], base_c, em_c, em_s, label)
             if geom == "monolith" and em_s > 0.1:
                 # Glowing core emitter seam on monolith front face
                 p = st["position"]
-                add_box((p[0], p[1], p[2] + st["scale"][2] * 0.52), (0.12, st["scale"][1] * 0.72, 0.06), (0, 0, 0), em_c, em_c, em_s * 1.4)
+                add_box((p[0], p[1], p[2] + st["scale"][2] * 0.52), (0.12, st["scale"][1] * 0.72, 0.06), (0, 0, 0), em_c, em_c, em_s * 1.4, label)
 
     # Add persistent characters
     for ch in project.get("characters", []):
         cid = ch.get("id", "explorer_01")
         st = phys["characters"].get(cid, {"position": ch.get("base_position", [-1.15, 0.0, 1.65])})
         cx, cy, cz = st["position"]
+        movement = (active_sc.get("movements") or {}).get(cid)
+        if movement:
+            cx, cy, cz = position_at(validate_payload(movement["payload"]), local_t)
+        atlas = ch.get("expression_atlas")
+        if atlas:
+            if (not any(beat["id"] == cid for beat in active_sc.get("characters", []))
+                    and cid not in active_sc.get("expressions", {})
+                    and cid not in (active_sc.get("movements") or {})):
+                continue
+            take = active_sc.get("expressions", {}).get(cid)
+            cell = cell_at(take["cypher"], math.floor(local_t * 1000 + 1e-7)) if take else "A1"
+            sprite = atlas_cells(atlas["png"])[CELLS.index(cell)]
+            center = (cx, cy + atlas["center_y_m"], cz)
+            label = register(cid, "expression_atlas", center, expression=cell)
+            projected = _project(center, cam_pos, right, up, fwd, width, height, f_px)
+            if projected:
+                x, y, depth = projected
+                side = max(1, round(atlas["height_m"] * f_px / depth))
+                # Resize only the part that intersects the viewport so a close-up stays bounded.
+                left, top = round(x - side / 2), round(y - side / 2)
+                box = (max(0, left), max(0, top), min(width, left + side), min(height, top + side))
+                if box[0] < box[2] and box[1] < box[3]:
+                    crop = tuple((p - origin) * sprite.width / side for p, origin in zip(box, (left, top, left, top)))
+                    tile = sprite.resize((box[2] - box[0], box[3] - box[1]), Image.Resampling.LANCZOS, box=crop)
+                    drawables.append((depth, label, (tile, box)))
+            continue
+        label = register(cid, "character", (cx, cy, cz))
         suit = _hex_rgb("#334155")
         helmet = _hex_rgb("#cbd5e1")
         # Legs, torso, shoulders, head/visor
-        add_box((cx - 0.11, cy + 0.45, cz), (0.15, 0.9, 0.18), (0, 0, 0), suit)
-        add_box((cx + 0.11, cy + 0.45, cz), (0.15, 0.9, 0.18), (0, 0, 0), suit)
-        add_box((cx, cy + 1.18, cz), (0.44, 0.56, 0.24), (0, 0, 0), suit)
-        add_box((cx, cy + 1.45, cz), (0.58, 0.15, 0.26), (0, 0, 0), _lerp_rgb(suit, accent_rgb, 0.35), accent_rgb, 0.35)
-        add_box((cx, cy + 1.72, cz), (0.28, 0.28, 0.28), (0, 0, 0), helmet, accent_rgb, 0.75)
+        add_box((cx - 0.11, cy + 0.45, cz), (0.15, 0.9, 0.18), (0, 0, 0), suit, label=label)
+        add_box((cx + 0.11, cy + 0.45, cz), (0.15, 0.9, 0.18), (0, 0, 0), suit, label=label)
+        add_box((cx, cy + 1.18, cz), (0.44, 0.56, 0.24), (0, 0, 0), suit, label=label)
+        add_box((cx, cy + 1.45, cz), (0.58, 0.15, 0.26), (0, 0, 0), _lerp_rgb(suit, accent_rgb, 0.35), accent_rgb, 0.35, label)
+        add_box((cx, cy + 1.72, cz), (0.28, 0.28, 0.28), (0, 0, 0), helmet, accent_rgb, 0.75, label)
 
     # Painter's algorithm sort (far -> near)
-    polys.sort(key=lambda item: item[0], reverse=True)
-    for _, pts, fill_c, edge_c in polys:
-        draw.polygon(pts, fill=fill_c, outline=edge_c)
+    drawables.sort(key=lambda item: item[0], reverse=True)
+    for _, label, payload in drawables:
+        if len(payload) == 2:
+            tile, box = payload
+            alpha = tile.getchannel("A")
+            img.paste(tile, box[:2], alpha)
+            if labels is not None:
+                labels.paste(label, box, alpha.point(lambda value: 255 if value >= 128 else 0))
+        else:
+            points, fill_color, outline = payload
+            draw.polygon(points, fill=fill_color, outline=outline)
+            if label_draw is not None:
+                label_draw.polygon(points, fill=label)
 
     # Bioluminescent radial halo around glowing structure
     if env == "deep_ocean" and project.get("objects"):
@@ -307,7 +359,7 @@ def render_frame_pil(
                     draw.ellipse((hp[0] - r, hp[1] - r, hp[0] + r, hp[1] + r), fill=(accent_rgb[0], accent_rgb[1], accent_rgb[2], a))
 
     # Drifting marine snow / atmospheric particles
-    if env != "gray_asset_stage":
+    if env not in ("gray_asset_stage", "noir_studio"):
         for i in range(len(_PARTICLES)):
             px = float(_PARTICLES[i, 0]) + math.sin(global_t_s * 0.4 + i) * 0.35
             py = float(_PARTICLES[i, 1]) + math.cos(global_t_s * 0.28 + i * 0.7) * 0.25
@@ -318,10 +370,47 @@ def render_frame_pil(
                 alpha = int(max(30, min(190, 210 / (1.0 + pp[2] * 0.25))))
                 draw.ellipse((pp[0] - sz, pp[1] - sz, pp[0] + sz, pp[1] + sz), fill=(accent_rgb[0] // 2 + 125, accent_rgb[1] // 2 + 125, 255, alpha))
 
+    title = active_sc.get("screen_title")
+    if title:
+        # An opaque title panel also masks world entities for visibility measurements.
+        panel = (0, 0, round(width * .43), height - 1)
+        draw.rectangle(panel, fill="#101e1b")
+        if label_draw is not None:
+            label_draw.rectangle(panel, fill=0)
+        margin = round(width * .05)
+        draw.rectangle((margin, height * .20, margin + width * .048, height * .212), fill="#e6a270")
+        for key, fraction, vertical, color in (
+            ("brand", .032, .25, "#e6a270"),
+            ("headline", .093, .34, "#f6efdf"),
+            ("detail", .044, .63, "#c8d8cc"),
+            ("action", .040, .76, "#ffbc8a"),
+        ):
+            value = title.get(key, "")
+            if not value:
+                continue
+            font = _get_font(max(12, round(height * fraction)))
+            for size in range(round(height * fraction), 9, -1):
+                font = _get_font(size)
+                if max(draw.textlength(line, font=font) for line in value.splitlines()) < width * .34:
+                    break
+            draw.multiline_text((margin, height * vertical), value, font=font, fill=color, spacing=3)
+
     # Cinema letterbox bars
     bar_h = max(14, int(height * 0.065))
     draw.rectangle((0, 0, width, bar_h), fill=(4, 7, 12, 235))
     draw.rectangle((0, height - bar_h, width, height), fill=(4, 7, 12, 235))
+
+    if label_draw is not None:
+        label_draw.rectangle((0, 0, width, bar_h), fill=0)
+        label_draw.rectangle((0, height - bar_h, width, height), fill=0)
+    if ground_truth is not None:
+        mask = np.asarray(labels)
+        for entity in rendered.values():
+            ys, xs = np.nonzero(mask == entity.pop("label"))
+            entity["visible_pixels"] = int(xs.size)
+            entity["bbox_px"] = [int(xs.min()), int(ys.min()), int(xs.max()) + 1, int(ys.max()) + 1] if xs.size else None
+        ground_truth.update(scene_id=active_sc["id"], time_s=global_t_s, camera=pose, lighting=lighting,
+                            entities=list(rendered.values()))
 
     if show_hud:
         font_sm = _get_font(max(10, int(height * 0.032)))

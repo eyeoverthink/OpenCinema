@@ -19,8 +19,11 @@ import re
 import uuid
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
+from .expression import ExpressionAtlas, ExpressionTake, compile_cypher, voice_duration, MAX_EMBEDDED, decode_embedded
+from .gait import MovementTake, validate_payload, verify_gait_binding
+from .cypher_contract import verify_binding
 from .asset_sheets import generate_asset_sheet
 from .camera_vault import (
     bake_camera_keyframes,
@@ -93,6 +96,7 @@ class CharacterSpec(BaseModel):
     avatar_asset_id: str | None = None
     avatar_url: str | None = None
     avatar_abs_path: str | None = None
+    expression_atlas: ExpressionAtlas | None = None
     sheet_spec: dict[str, Any] = Field(default_factory=dict)
     base_position: list[float] = Field(default_factory=lambda: [-1.15, 0.0, 1.65])
     scale: float = 1.0
@@ -132,6 +136,13 @@ class LightingSpec(BaseModel):
     rim_pos: list[float] = Field(default_factory=lambda: [-1.2, 4.2, -3.8])
 
 
+class ScreenTitle(BaseModel):
+    brand: str = Field(max_length=32)
+    headline: str = Field(max_length=48)
+    detail: str = Field(default="", max_length=48)
+    action: str = Field(default="", max_length=40)
+
+
 class SceneSpec(BaseModel):
     id: str = "S01"
     scene: str = "Opening Scene"
@@ -147,6 +158,10 @@ class SceneSpec(BaseModel):
     ambience: str = "Deep harmonic underwater resonance and distant sonar pulse"
     scene_description: str = ""
     combined_prompt: str = ""
+    expressions: dict[str, ExpressionTake] = Field(default_factory=dict, max_length=24)
+    movements: dict[str, MovementTake] = Field(default_factory=dict, max_length=24)
+    voice_wav: str | None = Field(default=None, max_length=MAX_EMBEDDED)
+    screen_title: ScreenTitle | None = None
 
 
 _PROJECT_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
@@ -180,6 +195,45 @@ class MovieProject(BaseModel):
     scenes: list[SceneSpec] = Field(default_factory=list)
     timeline: dict[str, Any] = Field(default_factory=dict)
     validation: dict[str, Any] = Field(default_factory=dict)
+
+    @model_validator(mode="after")
+    def validate_expression_tracks(self) -> "MovieProject":
+        actors = {actor.id: actor for actor in self.characters}
+        if any(scene.expressions or scene.voice_wav for scene in self.scenes) and len(actors) != len(self.characters):
+            raise ValueError("Use unique actor IDs for expression tracks.")
+        for scene in self.scenes:
+            duration_ms = round(scene.duration * 1000)
+            for actor_id, take in scene.expressions.items():
+                if actor_id not in actors or actors[actor_id].expression_atlas is None:
+                    raise ValueError(f"Expression track has no atlas for actor {actor_id!r}.")
+                if take.reference_binding is not None:
+                    verified = verify_binding(take.reference_binding, take.cypher,
+                                              decode_embedded(actors[actor_id].expression_atlas.png, "image/png"),
+                                              actor_id, scene.id)
+                    if verified["duration_ms"] / 1000 != scene.duration:
+                        raise ValueError("Reference rehearsal must preserve its source duration.")
+                    if scene.voice_wav is not None or scene.dialogue:
+                        raise ValueError("Reference rehearsal has no verified source speech. Use a separate voice scene.")
+                if compile_cypher(take.cypher)[0][-1] > duration_ms:
+                    raise ValueError("Expression cues extend beyond the scene.")
+            if scene.voice_wav is not None:
+                duration = voice_duration(scene.voice_wav)
+                if not 0 < duration <= min(scene.duration + .001, 60.0):
+                    raise ValueError("Embedded voice must fit in its scene and last at most 60 seconds.")
+        if any(scene.movements for scene in self.scenes) and len(actors) != len(self.characters):
+            raise ValueError("Use unique actor IDs for movement tracks.")
+        for scene in self.scenes:
+            for actor_id, take in scene.movements.items():
+                if actor_id not in actors:
+                    raise ValueError(f"Movement track has no actor {actor_id!r}.")
+                parsed = validate_payload(take.payload)
+                if take.reference_binding is not None:
+                    verify_gait_binding(take.reference_binding, take.payload, actor_id, scene.id)
+                    if abs(parsed["duration_s"] - scene.duration) > 1e-6:
+                        raise ValueError("Reference gait rehearsal must preserve its source duration.")
+                if parsed["keys"][-1]["t"] > scene.duration + 1e-6:
+                    raise ValueError("Movement keys extend beyond the scene.")
+        return self
 
 
 ENVIRONMENT_DEFAULTS: dict[str, dict[str, Any]] = {
@@ -308,7 +362,8 @@ def _target_position_for(target_id: str, objects: list[WorldObjectSpec], chars: 
             return [o.position[0], o.position[1], o.position[2]]
     for c in chars:
         if c.id == target_id:
-            return [c.base_position[0], 1.45, c.base_position[2]]
+            center = c.base_position[1] + c.expression_atlas.center_y_m if c.expression_atlas else 1.45
+            return [c.base_position[0], center, c.base_position[2]]
     return [0.35, 1.75, -1.2]
 
 

@@ -1,0 +1,16 @@
+{
+  "id": "juniper-rail-001",
+  "simulation": true,
+  "client": "Juniper & Rail Coffee",
+  "product": "A three-roast tasting box",
+  "audience": "Weekend market shoppers who want to discover a new roast",
+  "offer": "Three small-batch coffee samples in one tasting box",
+  "call_to_action": "Find us at the Saturday market",
+  "constraint": "A 12–20 second widescreen commercial with spoken voice, a clear product name and a final call to action held at least 2.5 seconds.",
+  "budget_credits": 32,
+  "script": [
+    {"id":"S01","headline":"Make time\nfor good coffee.","detail":"A Saturday worth slowing down for.","line":"Saturday starts with a slower cup. Meet Juniper and Rail Coffee."},
+    {"id":"S02","headline":"Three roasts.\nOne tasting box.","detail":"Try a little of each.","line":"Take home three small batch roasts. Find the one you'll reach for first."},
+    {"id":"S03","headline":"See you\nSaturday.","detail":"Juniper & Rail tasting box","line":"Look for the Juniper and Rail tasting box at the Saturday market."}
+  ]
+}

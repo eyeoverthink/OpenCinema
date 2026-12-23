@@ -1,0 +1,27 @@
+{
+  "schema": "pi-commercial-brief/2",
+  "id": "morrowline-arc-002",
+  "simulation": true,
+  "client": "Morrowline Studio",
+  "product": "Arc desk light",
+  "audience": "People setting up a small creative workspace",
+  "offer": "An original desk light design concept with a slim upright and warm light panel",
+  "call_to_action": "Explore the Arc concept",
+  "constraint": "A 12-20 second widescreen commercial with speech, clear product display and final CTA held at least 2.5 seconds. Fictional concept, not an available retail product.",
+  "budget_credits": 32,
+  "palette": {"background": "#183349", "plinth": "#33495b", "accent": "#e0b885"},
+  "product_plan": {
+    "parts": [
+      {"id": "product-base", "name": "Arc base", "position": [1.05, 0.74, 0.50], "size": [0.70, 0.13, 0.50], "color": "#889cae", "glow": 0.08},
+      {"id": "product-upright", "name": "Slim upright", "position": [0.80, 1.17, 0.46], "size": [0.105, 0.82, 0.12], "color": "#d1dbe1", "glow": 0.08},
+      {"id": "product-arm", "name": "Horizontal arm", "position": [1.11, 1.58, 0.46], "size": [0.73, 0.115, 0.13], "color": "#d1dbe1", "glow": 0.08},
+      {"id": "product-panel", "name": "Warm light panel", "position": [1.19, 1.49, 0.48], "size": [0.51, 0.075, 0.25], "color": "#ffe9b0", "glow": 0.45}
+    ],
+    "critical_parts": ["product-base", "product-upright", "product-panel"]
+  },
+  "script": [
+    {"id": "S01", "headline": "Make room\nfor focus.", "detail": "Meet the Arc desk light.", "line": "Meet the Morrowline Arc desk light. A little light for your creative space."},
+    {"id": "S02", "headline": "Arc desk light", "detail": "Slim upright. Warm panel. Clean base.", "line": "A slim upright, a warm light panel, and a clean base."},
+    {"id": "S03", "headline": "A place to\nmake things.", "detail": "Morrowline Studio design concept", "line": "Discover the Arc desk light concept from Morrowline Studio. Explore it today."}
+  ]
+}

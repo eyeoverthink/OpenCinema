@@ -10,6 +10,7 @@ Local Audio Engine for OpenCinema v0.1:
 
 from __future__ import annotations
 
+from io import BytesIO
 import math
 import os
 import subprocess
@@ -18,6 +19,8 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
+
+from ..expression import decode_embedded
 
 
 def list_sapi_voices() -> list[str]:
@@ -65,8 +68,8 @@ def synthesize_dialogue_wav(text: str, voice: str, out_wav: Path, target_sr: int
         return False
 
 
-def _read_wav_mono_resampled(wav_path: Path, target_sr: int = 48000) -> np.ndarray:
-    with wave.open(str(wav_path), "rb") as wf:
+def _read_wav_mono_resampled(wav_path: Path | BytesIO, target_sr: int = 48000) -> np.ndarray:
+    with wave.open(str(wav_path) if isinstance(wav_path, Path) else wav_path, "rb") as wf:
         ch = wf.getnchannels()
         sw = wf.getsampwidth()
         sr = wf.getframerate()
@@ -197,10 +200,22 @@ def build_movie_soundtrack(
     tts_count = 0
     char_voices = {c.get("id"): c.get("voice", "Microsoft David Desktop") for c in project.get("characters", [])}
     tmp_dir = work_dir or out_wav.parent
+    for sc in project.get("scenes", []):
+        if not sc.get("voice_wav"):
+            continue
+        wav_bytes = decode_embedded(sc["voice_wav"], "audio/wav")
+        mono = _read_wav_mono_resampled(BytesIO(wav_bytes), sample_rate)
+        start_idx = round(float(sc.get("start_s", 0.0)) * sample_rate)
+        end_idx = min(n, start_idx + len(mono))
+        if 0 <= start_idx < end_idx:
+            for channel in (left, right):
+                channel[start_idx:end_idx] *= .63
+                channel[start_idx:end_idx] += mono[:end_idx - start_idx] * .85
+
     if enable_tts:
         for sc in project.get("scenes", []):
             dial = str(sc.get("dialogue", "")).strip()
-            if not dial:
+            if not dial or sc.get("voice_wav"):
                 continue
             s0 = float(sc.get("start_s", 0.0)) + 0.45
             if s0 >= dur - 0.3:

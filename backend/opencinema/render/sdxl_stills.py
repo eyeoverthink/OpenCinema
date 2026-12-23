@@ -26,9 +26,11 @@ from typing import Any
 
 import httpx
 import numpy as np
-from PIL import Image, ImageDraw
+from PIL import Image, ImageDraw, ImageFilter
 
 from ..config import COMFYUI_BASE_URL, OLLAMA_BASE_URL
+from ..expression import CELLS, atlas_cells, cell_at
+from ..gait import position_at
 from .software_3d import _get_font
 
 SDXL_CHECKPOINT = os.environ.get("OPENCINEMA_SDXL_CHECKPOINT", "sd_xl_base_1.0.safetensors")
@@ -262,7 +264,8 @@ def _env(scene: dict[str, Any]) -> str:
 
 def cast_in_scene(scene: dict[str, Any], project: dict[str, Any]) -> list[dict[str, Any]]:
     """Who is in the shot: cast named in the description or the scene's actions, or everyone for "they"."""
-    cast = [c for c in project.get("characters", []) or [] if c.get("name")]
+    # A character with a sheet is drawn on top of the painting, so the painter must not add a second one.
+    cast = [c for c in project.get("characters", []) or [] if c.get("name") and not c.get("expression_atlas")]
     desc = str(scene.get("scene_description", ""))
     text = " ".join([desc] + [str(b.get("action", "")) for b in scene.get("characters", []) or []])
     named = [c for c in cast if re.search(rf"\b{re.escape(str(c['name']))}\b", text, re.I)]
@@ -617,9 +620,7 @@ def camera_window(move: str, t: float) -> tuple[float, float, float]:
     return lerp(1.0, 1.22), 0.5, 0.5
 
 
-def view(img: Image.Image, move: str, t: float, width: int, height: int) -> Image.Image:
-    zoom, cx, cy = camera_window(move, t)
-    W, H = img.size
+def _window(W: int, H: int, zoom: float, cx: float, cy: float, width: int, height: int) -> tuple[float, float, float, float]:
     target = width / height
     # the largest window of the output's aspect that fits the painting, shrunk by the zoom
     if W / H > target:
@@ -630,15 +631,71 @@ def view(img: Image.Image, move: str, t: float, width: int, height: int) -> Imag
         vh = vw / target
     x0 = min(max(cx * W - vw / 2, 0), W - vw)
     y0 = min(max(cy * H - vh / 2, 0), H - vh)
+    return x0, y0, vw, vh
+
+
+def view(img: Image.Image, move: str, t: float, width: int, height: int) -> Image.Image:
+    x0, y0, vw, vh = _window(*img.size, *camera_window(move, t), width, height)
     return img.resize((width, height), Image.LANCZOS, box=(x0, y0, x0 + vw, y0 + vh))
+
+
+# ── people who act on top of a painting ───────────────────────────────────────
+
+FRAME_TALL_M = 2.6  # how much of the world the unzoomed picture shows from top to bottom
+GROUND = 0.955  # where the floor meets the unzoomed picture, as a share of its height
+
+
+def _in_scene(scene: dict[str, Any], cid: str) -> bool:
+    return (cid in (scene.get("expressions") or {}) or cid in (scene.get("movements") or {})
+            or any(b.get("id") == cid for b in scene.get("characters") or []))
+
+
+def draw_actors(frame: Image.Image, size: tuple[int, int], scene: dict[str, Any], project: dict[str, Any], move: str,
+                t: float, local_s: float) -> Image.Image:
+    """Everyone with a sheet, placed in the painting and seen through the same camera, so they stay where they stand."""
+    width, height = frame.size
+    bx, by, bw, bh = _window(*size, 1.0, 0.5, 0.5, width, height)
+    x0, y0, vw, _ = _window(*size, *camera_window(move, t), width, height)
+    metre, scale = bh / FRAME_TALL_M, width / vw
+    people = []
+    for ch in project.get("characters") or []:
+        atlas, cid = ch.get("expression_atlas"), ch.get("id")
+        if atlas and _in_scene(scene, cid):
+            walk = (scene.get("movements") or {}).get(cid)
+            people.append((position_at(walk["payload"], local_s) if walk else ch.get("base_position") or [0, 0, 0], atlas, cid))
+    for (px, py, _z), atlas, cid in sorted(people, key=lambda p: p[0][2]):  # far first
+        take = (scene.get("expressions") or {}).get(cid)
+        cell = cell_at(take["cypher"], math.floor(local_s * 1000 + 1e-7)) if take else "A1"
+        sprite = atlas_cells(atlas["png"])[CELLS.index(cell)]
+        side = max(1, round(atlas["height_m"] * metre * scale))
+        cx = (bx + bw / 2 + px * metre - x0) * scale
+        cy = (by + bh * GROUND - (py + atlas["center_y_m"]) * metre - y0) * scale
+        left, top = round(cx - side / 2), round(cy - side / 2)
+        tile = sprite.resize((side, side), Image.LANCZOS)
+        l, _t, r, b = tile.getchannel("A").getbbox() or (0, 0, 0, 0)
+        if abs(py + atlas["center_y_m"] - atlas["height_m"] / 2) < 0.1:  # standing: a soft shadow joins feet and floor
+            shadow = Image.new("L", (width, height))
+            tall = max(2, side // 28)
+            ImageDraw.Draw(shadow).ellipse((left + l, top + b - tall, left + r, top + b + tall), fill=130)
+            frame.paste((0, 0, 0), (0, 0), shadow.filter(ImageFilter.GaussianBlur(max(1, side // 60))))
+        frame.paste(tile, (left, top), tile)
+    return frame
 
 
 class StillsRenderer:
     """Frame source with the same shape as render_frame_pil: (project, t) -> image."""
 
-    def __init__(self, scenes: list[PaintedScene], width: int, height: int):
+    def __init__(self, scenes: list[PaintedScene], width: int, height: int, project: dict[str, Any] | None = None):
         self.scenes = sorted(scenes, key=lambda s: s.start)
         self.width, self.height = width, height
+        self.project = project or {}
+        self.script = {s.get("id"): s for s in self.project.get("scenes") or []}
+
+    def _shot(self, s: PaintedScene, local_s: float) -> Image.Image:
+        t = local_s / max(s.duration, 1e-6)
+        img = view(s.image, s.move, t, self.width, self.height)
+        scene = self.script.get(s.scene_id)
+        return draw_actors(img, s.image.size, scene, self.project, s.move, t, local_s) if scene else img
 
     def _scene_at(self, t: float) -> int:
         idx = 0
@@ -650,14 +707,13 @@ class StillsRenderer:
     def frame(self, t: float, subtitles: bool = True) -> Image.Image:
         i = self._scene_at(t)
         s = self.scenes[i]
-        local = (t - s.start) / max(s.duration, 1e-6)
-        img = view(s.image, s.move, local, self.width, self.height)
+        img = self._shot(s, t - s.start)
         # cross-fade into the next scene over its first moments
         if i + 1 < len(self.scenes):
             nxt = self.scenes[i + 1]
             to_end = nxt.start - t
             if 0 <= to_end < CROSSFADE_S:
-                b = view(nxt.image, nxt.move, 0.0, self.width, self.height)
+                b = self._shot(nxt, 0.0)
                 img = Image.blend(img, b, 1 - to_end / CROSSFADE_S)
         return self._overlay(img, s.dialogue if subtitles else "")
 

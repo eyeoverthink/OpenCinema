@@ -274,7 +274,7 @@ def test_mcp_stdio_server_real_subprocess():
         proc.stdin.write(json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}) + "\n")
         proc.stdin.flush()
         r2 = json.loads(proc.stdout.readline())
-        assert len(r2["result"]["tools"]) == 12
+        assert len(r2["result"]["tools"]) == 13
 
         proc.stdin.write(json.dumps({
             "jsonrpc": "2.0", "id": 3, "method": "tools/call",
